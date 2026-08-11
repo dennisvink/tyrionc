@@ -1,0 +1,172 @@
+name: Build And Publish Release
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - .github/workflows/release.yml
+      - CHANGELOG.md
+      - Makefile
+      - src/**
+      - include/**
+      - tyrionc.ty
+      - compiler/**
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build (${{ matrix.artifact }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            artifact: tyrionc-mac-arm64
+          - runner: ubuntu-24.04
+            artifact: tyrionc-linux-amd64
+          - runner: ubuntu-24.04-arm
+            artifact: tyrionc-linux-arm64
+
+    steps:
+      - name: Checkout tyrionc
+        uses: actions/checkout@v6
+
+      - name: Build Bootstrap Compiler
+        shell: bash
+        run: |
+          set -euo pipefail
+          make
+          test -x build/tyrionc
+          test "$(./build/tyrionc --version)" = "tyrionc 1.0.0"
+
+      - name: Test Bootstrap Runtime
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./build/tyrionc --runtime-selftest
+          ./build/tyrionc --eval-selftest
+          ./build/tyrionc --scan tyrionc.ty
+
+      - name: Compile Archived Tyrion Compiler
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p validation
+          ./build/tyrionc \
+            --selfhost-cli "$GITHUB_WORKSPACE/tyrionc.ty" \
+            --build "$GITHUB_WORKSPACE/tyrionc.ty" \
+            --out "$GITHUB_WORKSPACE/validation/c1"
+          test -x validation/c1
+          test -f validation/c1.s
+          test -f validation/c1.tyn
+          test "$(./validation/c1 --version)" = "tyrion compiler 1.0.0"
+
+      - name: Prepare Release Binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cp build/tyrionc "dist/${{ matrix.artifact }}"
+          chmod +x "dist/${{ matrix.artifact }}"
+          test -x "dist/${{ matrix.artifact }}"
+
+      - name: Upload Built Binary
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.artifact }}
+          path: dist/${{ matrix.artifact }}
+          if-no-files-found: error
+
+  publish:
+    name: Publish Release
+    needs:
+      - build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Download Built Binaries
+        uses: actions/download-artifact@v7
+        with:
+          pattern: tyrionc-*
+          path: dist
+          merge-multiple: true
+
+      - name: Resolve Version From Changelog
+        shell: pwsh
+        run: |
+          if (!(Test-Path "CHANGELOG.md")) {
+            throw "Missing CHANGELOG.md"
+          }
+
+          $lines = Get-Content "CHANGELOG.md"
+          $line = $lines | Where-Object { $_ -match '^\s*##\s+v?(\d+\.\d+\.\d+)(?:\s|$)' } | Select-Object -First 1
+          if (-not $line) {
+            throw "Could not find semantic version heading in CHANGELOG.md"
+          }
+          if ($line -notmatch '^\s*##\s+v?(\d+\.\d+\.\d+)(?:\s|$)') {
+            throw "Invalid semantic version heading in CHANGELOG.md"
+          }
+
+          $version = $Matches[1]
+          $start = [Array]::IndexOf($lines, $line)
+          $notes = New-Object System.Collections.Generic.List[string]
+
+          for ($i = $start + 1; $i -lt $lines.Count; $i++) {
+            if ($lines[$i] -match '^\s*##\s+v?\d+\.\d+\.\d+(?:\s|$)') {
+              break
+            }
+            $notes.Add($lines[$i])
+          }
+
+          $releaseNotes = ($notes -join "`n").Trim()
+          if ([string]::IsNullOrWhiteSpace($releaseNotes)) {
+            throw "CHANGELOG.md section for $version has no release notes"
+          }
+
+          $releaseNotes | Out-File -FilePath "release-notes.md" -Encoding utf8
+          "RELEASE_TAG=$version" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "RELEASE_NAME=$version" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = $env:RELEASE_TAG
+          $name = $env:RELEASE_NAME
+          $repo = "${{ github.repository }}"
+          $target = "${{ github.sha }}"
+
+          gh release view $tag --repo $repo *> $null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create $tag --repo $repo --target $target --title $name --notes-file release-notes.md
+            if ($LASTEXITCODE -ne 0) {
+              gh release view $tag --repo $repo *> $null
+              if ($LASTEXITCODE -ne 0) {
+                throw "Could not create or access release $tag"
+              }
+            }
+          }
+
+          gh release edit $tag --repo $repo --title $name --notes-file release-notes.md
+          Get-ChildItem -Path dist -File | ForEach-Object {
+            gh release upload $tag $_.FullName --repo $repo --clobber
+            if ($LASTEXITCODE -ne 0) {
+              throw "Could not upload release asset $($_.FullName)"
+            }
+          }
