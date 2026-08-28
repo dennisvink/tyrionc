@@ -17,6 +17,12 @@ typedef struct TyString {
     size_t len;
 } TyString;
 
+typedef struct TyValueString {
+    size_t refcount;
+    char *data;
+    size_t len;
+} TyValueString;
+
 typedef enum TyValueKind {
     TY_VALUE_NONE = 0,
     TY_VALUE_BOOL,
@@ -24,6 +30,7 @@ typedef enum TyValueKind {
     TY_VALUE_FLOAT,
     TY_VALUE_STRING,
     TY_VALUE_LIST,
+    TY_VALUE_RANGE,
     TY_VALUE_DICT,
     TY_VALUE_FILE,
     TY_VALUE_LAMBDA,
@@ -43,6 +50,7 @@ typedef struct TyWriter TyWriter;
 typedef struct TyAstBuilder TyAstBuilder;
 
 typedef struct TyList {
+    size_t refcount;
     TyValue *items;
     size_t len;
     size_t cap;
@@ -54,9 +62,14 @@ typedef struct TyDictEntry {
 } TyDictEntry;
 
 typedef struct TyDict {
+    size_t refcount;
     TyDictEntry *items;
     size_t len;
     size_t cap;
+    /* Optional open-addressed lookup index. `items` remains the canonical
+     * insertion-ordered representation used by iteration and cache encoding. */
+    size_t *index_slots;
+    size_t index_cap;
 } TyDict;
 
 typedef struct TyFileStream {
@@ -80,14 +93,18 @@ typedef struct TyTokenRecordValue {
 
 struct TyValue {
     TyValueKind kind;
-    bool borrowed;
     union {
         bool b;
         int64_t i;
         double f;
-        TyString s;
-        TyList list;
-        TyDict dict;
+        TyValueString *s;
+        TyList *list;
+        struct {
+            int64_t start;
+            int64_t stop;
+            int64_t step;
+        } range;
+        TyDict *dict;
         TyFileValue file;
         struct {
             TyString param;
@@ -147,8 +164,12 @@ typedef enum TyTokenKind {
     TY_TOKEN_MINUS,
     TY_TOKEN_STAR,
     TY_TOKEN_SLASH,
+    TY_TOKEN_FLOOR,
     TY_TOKEN_PERCENT,
     TY_TOKEN_PLUSEQ,
+    TY_TOKEN_FLOOREQ,
+    TY_TOKEN_PIPE,
+    TY_TOKEN_PIPEEQ,
     TY_TOKEN_EQ,
     TY_TOKEN_EQEQ,
     TY_TOKEN_NE,
@@ -157,6 +178,7 @@ typedef enum TyTokenKind {
     TY_TOKEN_GT,
     TY_TOKEN_GE,
     TY_TOKEN_KW_DEF,
+    TY_TOKEN_KW_DEL,
     TY_TOKEN_KW_CLASS,
     TY_TOKEN_KW_IF,
     TY_TOKEN_KW_ELIF,
@@ -182,6 +204,17 @@ typedef enum TyTokenKind {
     TY_TOKEN_KW_UNLESS,
     TY_TOKEN_KW_LAMBDA,
     TY_TOKEN_KW_YIELD,
+    TY_TOKEN_POW,
+    TY_TOKEN_POWEQ,
+    TY_TOKEN_AMP,
+    TY_TOKEN_CARET,
+    TY_TOKEN_TILDE,
+    TY_TOKEN_LSHIFT,
+    TY_TOKEN_RSHIFT,
+    TY_TOKEN_AMPEQ,
+    TY_TOKEN_CARETEQ,
+    TY_TOKEN_LSHIFTEQ,
+    TY_TOKEN_RSHIFTEQ,
     TY_TOKEN_UNKNOWN
 } TyTokenKind;
 
@@ -241,6 +274,7 @@ typedef enum TyExprKind {
     TY_EXPR_STRING,
     TY_EXPR_VAR,
     TY_EXPR_KWARG,
+    TY_EXPR_STARRED,
     TY_EXPR_LAMBDA,
     TY_EXPR_CALL,
     TY_EXPR_METHOD_CALL,
@@ -259,6 +293,7 @@ typedef enum TyExprKind {
 
 typedef struct TyParam {
     TyString name;
+    bool vararg;
     bool has_default;
     size_t default_start;
     size_t default_end;
@@ -325,6 +360,10 @@ typedef struct TyStmt {
     size_t function_index;
     size_t token_start;
     size_t token_end;
+    /* Header statements are executed repeatedly by the bootstrap evaluator.
+       Cache their already-parsed top-level colon rather than rescanning token
+       ranges on every loop/branch iteration. */
+    size_t header_colon;
     TyBlock body;
     size_t body_statement_start;
     size_t body_statement_end;
@@ -333,6 +372,13 @@ typedef struct TyStmt {
     size_t column;
 } TyStmt;
 
+typedef struct TyParsedExprEntry {
+    size_t start;
+    size_t end;
+    TyExpr *expr;
+    bool occupied;
+} TyParsedExprEntry;
+
 typedef struct TyStmtList {
     TyStmt *items;
     size_t len;
@@ -340,6 +386,9 @@ typedef struct TyStmtList {
     size_t *function_start;
     size_t *function_end;
     size_t function_range_count;
+    TyParsedExprEntry *expression_cache;
+    size_t expression_cache_len;
+    size_t expression_cache_cap;
 } TyStmtList;
 
 typedef enum TyExecSignal {
@@ -393,23 +442,40 @@ typedef struct TyProgram {
 typedef struct TyBinding {
     TyString name;
     TyValue value;
-    bool owns_value;
 } TyBinding;
 
 typedef struct TyEnv {
     TyBinding *items;
     size_t len;
     size_t cap;
+    /* Ordered bindings remain the semantic source of truth.  The index is an
+     * internal accelerator for the bootstrap evaluator's repeated variable
+     * lookups and may be rebuilt or omitted on allocation failure. */
+    size_t *index_slots;
+    size_t index_cap;
 } TyEnv;
+
+typedef struct TyEvalContext {
+    const TyTokenList *tokens;
+    const TyProgram *program;
+    TyStmtList *statements;
+    const char *source_path;
+    const char *function_name;
+    bool has_pending_raise;
+    TyValue pending_raise;
+} TyEvalContext;
 
 typedef struct TyFrame {
     TyEnv locals;
     TyEnv *globals;
+    TyEvalContext *context;
 } TyFrame;
 
 TyString ty_string_copy(const char *data, size_t len);
 TyString ty_string_from_cstr(const char *data);
 void ty_string_free(TyString *s);
+int ty_cache_encode_value(const TyValue *value, TyString *out);
+int ty_cache_decode_value(const TyString *text, TyValue *out);
 bool ty_string_contains(TyString haystack, TyString needle);
 bool ty_string_starts_with(TyString value, TyString prefix);
 bool ty_string_ends_with(TyString value, TyString suffix);
@@ -427,6 +493,7 @@ TyValue ty_int(int64_t value);
 TyValue ty_float(double value);
 TyValue ty_string_value(TyString value);
 TyValue ty_list(void);
+TyValue ty_range(int64_t start, int64_t stop, int64_t step);
 TyValue ty_dict(void);
 TyValue ty_ast_record(void);
 bool ty_ast_kind_known(const char *kind, size_t len);
@@ -444,6 +511,8 @@ bool ty_writer_is_x86_backend(const TyValue *writer);
 bool ty_writer_failed(const TyValue *writer);
 int ty_writer_chunks(const TyValue *writer, size_t chunk_size, TyValue *out);
 TyValue ty_value_clone(const TyValue *value);
+TyValue ty_value_retain(const TyValue *value);
+int ty_value_make_unique(TyValue *value);
 TyValue ty_ast_builder_value(void);
 int64_t ty_ast_builder_len(const TyValue *value, int64_t lane);
 int ty_ast_builder_append(TyValue *value, int64_t lane, TyValue *item);
@@ -466,7 +535,6 @@ void ty_value_init(TyValue *value);
 int ty_value_copy(TyValue *dst, const TyValue *src);
 int ty_value_move(TyValue *dst, TyValue *src);
 void ty_value_release(TyValue *value);
-int ty_value_detach(TyValue *value);
 void ty_value_free(TyValue *value);
 bool ty_value_truthy(const TyValue *value);
 int ty_list_append(TyValue *list, TyValue item);
@@ -481,13 +549,11 @@ const TyValue *ty_object_attr_get_const(const TyValue *object, const char *name)
 void ty_env_init(TyEnv *env);
 void ty_env_free(TyEnv *env);
 int ty_env_set(TyEnv *env, const char *name, TyValue value);
-int ty_env_set_borrowed(TyEnv *env, const char *name, const TyValue *value);
 TyValue *ty_env_get(TyEnv *env, const char *name);
 const TyValue *ty_env_get_const(const TyEnv *env, const char *name);
 void ty_frame_init(TyFrame *frame, TyEnv *globals);
 void ty_frame_free(TyFrame *frame);
 int ty_frame_set_local(TyFrame *frame, const char *name, TyValue value);
-int ty_frame_set_local_borrowed(TyFrame *frame, const char *name, const TyValue *value);
 int ty_frame_set_global(TyFrame *frame, const char *name, TyValue value);
 TyValue *ty_frame_lookup(TyFrame *frame, const char *name);
 const TyValue *ty_frame_lookup_const(const TyFrame *frame, const char *name);
@@ -529,6 +595,7 @@ size_t ty_tokens_line_end(const TyTokenList *tokens, size_t start, size_t end);
 size_t ty_tokens_header_colon(const TyTokenList *tokens, size_t start, size_t end);
 size_t ty_tokens_assignment_eq(const TyTokenList *tokens, size_t start, size_t end);
 int ty_parse_statement_list(const TyTokenList *tokens, const TyProgram *program, TyStmtList *out);
+int ty_statement_expression_cached(const TyTokenList *tokens, TyStmtList *statements, size_t start, size_t end, const TyExpr **out);
 void ty_stmt_list_free(TyStmtList *statements);
 TyStmtInventory ty_statement_inventory(const TyTokenList *tokens, const TyProgram *program);
 void ty_statement_inventory_print(const TyStmtInventory *inventory, const char *path);

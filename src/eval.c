@@ -10,6 +10,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
 #include <time.h>
 #include <errno.h>
 #include <netdb.h>
@@ -18,48 +19,51 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-static const TyTokenList *g_exec_tokens = NULL;
-static const TyProgram *g_exec_program = NULL;
-static const TyStmtList *g_exec_statements = NULL;
-static const char *g_exec_source_path = NULL;
-static bool g_has_pending_raise = false;
-static TyValue g_pending_raise;
+static _Thread_local bool g_has_last_raise = false;
+static _Thread_local TyValue g_last_raise;
 
 static bool value_equal_shallow(const TyValue *left, const TyValue *right);
 static bool ast_value_is_canonical(const TyValue *value, size_t depth);
-static void pending_raise_set(TyValue value);
+static void pending_raise_set(TyEvalContext *context, TyValue value);
+static bool pending_raise_take(TyEvalContext *context, TyValue *out);
 
-static void pending_eval_failure(const char *phase, const char *name, size_t index) {
-    if (g_has_pending_raise) return;
+static TyString value_string_span(const TyValue *value) {
+    TyString span = {0};
+    if (value && value->kind == TY_VALUE_STRING && value->as.s) {
+        span.data = value->as.s->data;
+        span.len = value->as.s->len;
+    }
+    return span;
+}
+
+static void pending_eval_failure(TyEvalContext *context, const char *phase, const char *name, size_t index) {
+    if (context && context->has_pending_raise) return;
     char diagnostic[512];
     snprintf(
         diagnostic,
         sizeof(diagnostic),
-        "compiler evaluation failed phase=%s;function=%s;index=%zu",
+        "compiler evaluation failed phase=%s;function=%s;index=%zu;context=%s",
         phase ? phase : "unknown",
         name ? name : "<unknown>",
-        index
+        index,
+        context && context->function_name ? context->function_name : "<unknown>"
     );
-    pending_raise_set(ty_string_value(ty_string_from_cstr(diagnostic)));
+    pending_raise_set(context, ty_string_value(ty_string_from_cstr(diagnostic)));
 }
 
-static void value_read_from_owner(const TyValue *value, bool owner_is_borrowed, TyValue *out) {
-    if (owner_is_borrowed) {
-        *out = *value;
-        out->borrowed = true;
-    } else {
-        *out = ty_value_clone(value);
-    }
+static void value_read_from_owner(const TyValue *value, TyValue *out) {
+    *out = ty_value_retain(value);
 }
 
-static int frame_set_iteration_value(TyFrame *frame, const char *name, const TyValue *value, bool may_borrow) {
-    if (may_borrow) return ty_frame_set_local_borrowed(frame, name, value);
-    return ty_frame_set_local(frame, name, ty_value_clone(value));
+static int frame_set_iteration_value(TyFrame *frame, const char *name, const TyValue *value) {
+    TyValue retained = ty_value_retain(value);
+    if (value->kind != TY_VALUE_NONE && retained.kind == TY_VALUE_NONE) return -1;
+    return ty_frame_set_local(frame, name, retained);
 }
 
-static int execute_function_with_bound_args(const TyTokenList *tokens, const TyProgram *program, const TyStmtList *statements, const char *name, TyValue *args, const bool *supplied, size_t argc, TyValue *out);
-static int execute_function_with_args(const TyTokenList *tokens, const TyProgram *program, const TyStmtList *statements, const char *name, TyValue *args, size_t argc, TyValue *out) {
-    return execute_function_with_bound_args(tokens, program, statements, name, args, NULL, argc, out);
+static int execute_function_with_bound_args(TyEvalContext *context, const char *name, TyValue *args, const bool *supplied, size_t argc, TyValue *out);
+static int execute_function_with_args(TyEvalContext *context, const char *name, TyValue *args, size_t argc, TyValue *out) {
+    return execute_function_with_bound_args(context, name, args, NULL, argc, out);
 }
 
 static int eval_call_argument(const TyExpr *expr, TyFrame *frame, TyValue *out, bool *owned) {
@@ -67,9 +71,9 @@ static int eval_call_argument(const TyExpr *expr, TyFrame *frame, TyValue *out, 
     if (expr->kind == TY_EXPR_VAR) {
         const TyValue *value = ty_frame_lookup_const(frame, expr->text.data);
         if (!value) return -1;
-        *out = *value;
-        out->borrowed = true;
-        *owned = false;
+        *out = ty_value_retain(value);
+        if (value->kind != TY_VALUE_NONE && out->kind == TY_VALUE_NONE) return -1;
+        *owned = true;
         return 0;
     }
     if (ty_eval_expr(expr, frame, out) != 0) return -1;
@@ -84,6 +88,32 @@ static void free_call_arguments(TyValue *args, const bool *owned, size_t argc) {
     }
 }
 
+/* Grow the expanded positional-argument arrays without reallocating either
+ * array in place.  Keeping the old allocations alive until both replacement
+ * allocations succeed avoids GCC's -Wuse-after-free diagnostic on the error
+ * path (and, more importantly, makes a partial allocation failure safe). */
+static int grow_call_arguments(TyValue **args, bool **owned, size_t old_cap, size_t new_cap) {
+    if (!args || !owned || new_cap <= old_cap) return -1;
+    TyValue *next_args = (TyValue *)calloc(new_cap, sizeof(TyValue));
+    bool *next_owned = (bool *)calloc(new_cap, sizeof(bool));
+    if (!next_args || !next_owned) {
+        free(next_args);
+        free(next_owned);
+        return -1;
+    }
+    if (*args && old_cap > 0) memcpy(next_args, *args, old_cap * sizeof(TyValue));
+    if (*owned && old_cap > 0) memcpy(next_owned, *owned, old_cap * sizeof(bool));
+    free(*args);
+    free(*owned);
+    *args = next_args;
+    *owned = next_owned;
+    return 0;
+}
+
+static bool object_class_is(const TyValue *value, const char *class_name);
+static bool range_value_is(const TyValue *value);
+static bool range_value_field(const TyValue *value, const char *name, int64_t *out);
+
 static TyString value_to_string(const TyValue *value) {
     if (!value) return ty_string_from_cstr("none");
     char buf[64];
@@ -96,11 +126,14 @@ static TyString value_to_string(const TyValue *value) {
         case TY_VALUE_FLOAT:
             snprintf(buf, sizeof(buf), "%.15g", value->as.f);
             return ty_string_from_cstr(buf);
-        case TY_VALUE_STRING: return ty_string_copy(value->as.s.data, value->as.s.len);
+        case TY_VALUE_STRING: return ty_string_copy(value->as.s->data, value->as.s->len);
+        case TY_VALUE_RANGE:
+            snprintf(buf, sizeof(buf), "range(%lld, %lld, %lld)", (long long)value->as.range.start, (long long)value->as.range.stop, (long long)value->as.range.step);
+            return ty_string_from_cstr(buf);
         case TY_VALUE_LIST: {
             TyString out = ty_string_from_cstr("[");
-            for (size_t i = 0; i < value->as.list.len; i++) {
-                TyString item = value_to_string(&value->as.list.items[i]);
+            for (size_t i = 0; i < value->as.list->len; i++) {
+                TyString item = value_to_string(&value->as.list->items[i]);
                 size_t extra = item.len + (i == 0 ? 0 : 2) + 2;
                 char *buf = (char *)realloc(out.data, out.len + extra + 1u);
                 if (!buf) {
@@ -128,9 +161,9 @@ static TyString value_to_string(const TyValue *value) {
         case TY_VALUE_DICT:
         case TY_VALUE_AST_RECORD: {
             TyString out = ty_string_from_cstr("{");
-            for (size_t i = 0; i < value->as.dict.len; i++) {
-                TyString item = value_to_string(value->as.dict.items[i].value);
-                size_t extra = value->as.dict.items[i].key.len + item.len + (i == 0 ? 0 : 2) + 4;
+            for (size_t i = 0; i < value->as.dict->len; i++) {
+                TyString item = value_to_string(value->as.dict->items[i].value);
+                size_t extra = value->as.dict->items[i].key.len + item.len + (i == 0 ? 0 : 2) + 4;
                 char *buf = (char *)realloc(out.data, out.len + extra + 1u);
                 if (!buf) {
                     ty_string_free(&out);
@@ -143,8 +176,8 @@ static TyString value_to_string(const TyValue *value) {
                     out.data[out.len++] = ' ';
                 }
                 out.data[out.len++] = '\'';
-                memcpy(out.data + out.len, value->as.dict.items[i].key.data, value->as.dict.items[i].key.len);
-                out.len += value->as.dict.items[i].key.len;
+                memcpy(out.data + out.len, value->as.dict->items[i].key.data, value->as.dict->items[i].key.len);
+                out.len += value->as.dict->items[i].key.len;
                 out.data[out.len++] = '\'';
                 out.data[out.len++] = ':';
                 out.data[out.len++] = ' ';
@@ -193,6 +226,29 @@ static TyString value_to_string(const TyValue *value) {
     return ty_string_from_cstr("none");
 }
 
+static const char *ty_value_type_name(const TyValue *value) {
+    if (!value) return "NoneType";
+    switch (value->kind) {
+        case TY_VALUE_NONE: return "NoneType";
+        case TY_VALUE_BOOL: return "bool";
+        case TY_VALUE_INT: return "int";
+        case TY_VALUE_FLOAT: return "float";
+        case TY_VALUE_STRING: return "str";
+        case TY_VALUE_LIST: return "list";
+        case TY_VALUE_RANGE: return "range";
+        case TY_VALUE_DICT: return "dict";
+        case TY_VALUE_FILE: return "TextIOWrapper";
+        case TY_VALUE_LAMBDA: return "function";
+        case TY_VALUE_OBJECT: return "object";
+        case TY_VALUE_EXT: return "extension";
+        case TY_VALUE_WRITER: return "writer";
+        case TY_VALUE_AST_BUILDER: return "ast-builder";
+        case TY_VALUE_TOKEN_RECORD: return "token";
+        case TY_VALUE_AST_RECORD: return "record";
+    }
+    return "object";
+}
+
 static bool value_is_number(const TyValue *value) {
     return value && (value->kind == TY_VALUE_INT || value->kind == TY_VALUE_FLOAT || value->kind == TY_VALUE_BOOL);
 }
@@ -202,7 +258,7 @@ static double value_as_double(const TyValue *value) {
     return value->kind == TY_VALUE_FLOAT ? value->as.f : (double)value->as.i;
 }
 
-static int eval_binary(TyTokenKind op, TyValue left, TyValue right, TyValue *out) {
+static int eval_binary(TyEvalContext *context, TyTokenKind op, TyValue left, TyValue right, TyValue *out) {
     if (op == TY_TOKEN_KW_AND || op == TY_TOKEN_KW_OR) {
         bool l = ty_value_truthy(&left);
         bool r = ty_value_truthy(&right);
@@ -257,14 +313,24 @@ static int eval_binary(TyTokenKind op, TyValue left, TyValue right, TyValue *out
             found = key.data && ty_dict_get_const(&right, key.data) != NULL;
             ty_string_free(&key);
         } else if (right.kind == TY_VALUE_LIST) {
-            for (size_t i = 0; i < right.as.list.len && !found; i++) {
-                found = value_equal_shallow(&left, &right.as.list.items[i]);
+            for (size_t i = 0; i < right.as.list->len && !found; i++) {
+                found = value_equal_shallow(&left, &right.as.list->items[i]);
             }
         } else if (right.kind == TY_VALUE_STRING) {
             TyString needle = value_to_string(&left);
-            found = needle.data && ty_string_contains(right.as.s, needle);
+            found = needle.data && ty_string_contains(value_string_span(&right), needle);
             ty_string_free(&needle);
         } else {
+            char diagnostic[192];
+            snprintf(
+                diagnostic,
+                sizeof(diagnostic),
+                "membership requires a dictionary, list, or string; got left=%s right=%s in %s",
+                ty_value_type_name(&left),
+                ty_value_type_name(&right),
+                "<expression>"
+            );
+            pending_raise_set(context, ty_string_value(ty_string_from_cstr(diagnostic)));
             ty_value_free(&left);
             ty_value_free(&right);
             return -1;
@@ -325,11 +391,19 @@ static int eval_binary(TyTokenKind op, TyValue left, TyValue right, TyValue *out
         double rf = value_as_double(&right);
         int64_t li = left.kind == TY_VALUE_INT ? left.as.i : (left.kind == TY_VALUE_BOOL ? (left.as.b ? 1 : 0) : (int64_t)left.as.f);
         int64_t ri = right.kind == TY_VALUE_INT ? right.as.i : (right.kind == TY_VALUE_BOOL ? (right.as.b ? 1 : 0) : (int64_t)right.as.f);
+        if (op == TY_TOKEN_POW && ri < 0) use_float = true;
         if (op == TY_TOKEN_PLUS) *out = use_float ? ty_float(lf + rf) : ty_int(li + ri);
         else if (op == TY_TOKEN_MINUS) *out = use_float ? ty_float(lf - rf) : ty_int(li - ri);
         else if (op == TY_TOKEN_STAR) *out = use_float ? ty_float(lf * rf) : ty_int(li * ri);
+        else if (op == TY_TOKEN_POW) *out = use_float ? ty_float(pow(lf, rf)) : ty_int((int64_t)pow((double)li, (double)ri));
         else if (op == TY_TOKEN_SLASH) *out = rf == 0.0 ? ty_none() : (use_float ? ty_float(lf / rf) : ty_int(li / ri));
+        else if (op == TY_TOKEN_FLOOR) { if (rf == 0.0) *out = ty_none(); else { double q = floor(lf / rf); *out = use_float ? ty_float(q) : ty_int((int64_t)q); } }
         else if (op == TY_TOKEN_PERCENT && !use_float) *out = ri == 0 ? ty_none() : ty_int(li % ri);
+        else if (op == TY_TOKEN_AMP && !use_float) *out = ty_int(li & ri);
+        else if (op == TY_TOKEN_CARET && !use_float) *out = ty_int(li ^ ri);
+        else if (op == TY_TOKEN_PIPE && !use_float) *out = ty_int(li | ri);
+        else if (op == TY_TOKEN_LSHIFT && !use_float) *out = ri < 0 || ri >= 63 ? ty_none() : ty_int(li << ri);
+        else if (op == TY_TOKEN_RSHIFT && !use_float) *out = ri < 0 || ri >= 63 ? ty_none() : ty_int(li >> ri);
         else if (op == TY_TOKEN_LT) *out = ty_bool(lf < rf);
         else if (op == TY_TOKEN_LE) *out = ty_bool(lf <= rf);
         else if (op == TY_TOKEN_GT) *out = ty_bool(lf > rf);
@@ -344,6 +418,30 @@ static int eval_binary(TyTokenKind op, TyValue left, TyValue right, TyValue *out
         return 0;
     }
 
+    /* The language-level | operator also unions dictionaries.  Keep this
+       behavior in the bootstrap evaluator now that |= is represented by the
+       ordinary binary operator in the AST (rather than a hidden helper call),
+       so native lowering can handle numeric bitwise assignments directly. */
+    if (op == TY_TOKEN_PIPE && left.kind == TY_VALUE_DICT && right.kind == TY_VALUE_DICT) {
+        TyValue result = ty_dict();
+        for (size_t pass = 0; pass < 2; pass++) {
+            TyValue *source = pass == 0 ? &left : &right;
+            for (size_t i = 0; i < source->as.dict->len; i++) {
+                TyDictEntry *entry = &source->as.dict->items[i];
+                if (ty_dict_set(&result, entry->key.data, ty_value_clone(entry->value)) != 0) {
+                    ty_value_free(&left);
+                    ty_value_free(&right);
+                    ty_value_free(&result);
+                    return -1;
+                }
+            }
+        }
+        ty_value_free(&left);
+        ty_value_free(&right);
+        *out = result;
+        return 0;
+    }
+
     if (left.kind != TY_VALUE_INT || right.kind != TY_VALUE_INT) {
         ty_value_free(&left);
         ty_value_free(&right);
@@ -354,8 +452,14 @@ static int eval_binary(TyTokenKind op, TyValue left, TyValue right, TyValue *out
     if (op == TY_TOKEN_PLUS) *out = ty_int(l + r);
     else if (op == TY_TOKEN_MINUS) *out = ty_int(l - r);
     else if (op == TY_TOKEN_STAR) *out = ty_int(l * r);
+    else if (op == TY_TOKEN_POW) *out = r < 0 ? ty_float(pow((double)l, (double)r)) : ty_int((int64_t)pow((double)l, (double)r));
     else if (op == TY_TOKEN_SLASH) *out = r == 0 ? ty_none() : ty_int(l / r);
     else if (op == TY_TOKEN_PERCENT) *out = r == 0 ? ty_none() : ty_int(l % r);
+    else if (op == TY_TOKEN_AMP) *out = ty_int(l & r);
+    else if (op == TY_TOKEN_CARET) *out = ty_int(l ^ r);
+    else if (op == TY_TOKEN_PIPE) *out = ty_int(l | r);
+    else if (op == TY_TOKEN_LSHIFT) *out = r < 0 || r >= 63 ? ty_none() : ty_int(l << r);
+    else if (op == TY_TOKEN_RSHIFT) *out = r < 0 || r >= 63 ? ty_none() : ty_int(l >> r);
     else if (op == TY_TOKEN_LT) *out = ty_bool(l < r);
     else if (op == TY_TOKEN_LE) *out = ty_bool(l <= r);
     else if (op == TY_TOKEN_GT) *out = ty_bool(l > r);
@@ -432,6 +536,48 @@ static bool object_class_is(const TyValue *value, const char *class_name) {
            memcmp(value->as.object->class_name.data, class_name, value->as.object->class_name.len) == 0;
 }
 
+/* Range values use a compact immutable triple in the bootstrap value ABI. */
+static bool range_value_is(const TyValue *value) {
+    return value && value->kind == TY_VALUE_RANGE;
+}
+
+static bool range_value_field(const TyValue *value, const char *name, int64_t *out) {
+    if (!range_value_is(value) || !out) return false;
+    if (strcmp(name, "start") == 0) *out = value->as.range.start;
+    else if (strcmp(name, "stop") == 0) *out = value->as.range.stop;
+    else if (strcmp(name, "step") == 0) *out = value->as.range.step;
+    else return false;
+    return true;
+}
+
+static bool range_value_length(const TyValue *value, int64_t *out) {
+    int64_t start = 0, stop = 0, step = 0;
+    if (!out || !range_value_field(value, "start", &start) ||
+        !range_value_field(value, "stop", &stop) || !range_value_field(value, "step", &step) || step == 0) return false;
+    if ((step > 0 && start >= stop) || (step < 0 && start <= stop)) {
+        *out = 0;
+        return true;
+    }
+    int64_t distance = step > 0 ? stop - start : start - stop;
+    int64_t stride = step > 0 ? step : -step;
+    *out = (distance + stride - 1) / stride;
+    return true;
+}
+
+static bool range_value_at(const TyValue *value, int64_t index, TyValue *out) {
+    int64_t length = 0, start = 0, step = 0;
+    if (!out || !range_value_length(value, &length) || !range_value_field(value, "start", &start) ||
+        !range_value_field(value, "step", &step)) return false;
+    if (index < 0) index += length;
+    if (index < 0 || index >= length) return false;
+    *out = ty_int(start + index * step);
+    return true;
+}
+
+static TyValue range_value_new(int64_t start, int64_t stop, int64_t step) {
+    return ty_range(start, stop, step);
+}
+
 static bool value_equal_shallow(const TyValue *left, const TyValue *right) {
     if (!left || !right) return false;
     if (left->kind != right->kind) return false;
@@ -440,8 +586,12 @@ static bool value_equal_shallow(const TyValue *left, const TyValue *right) {
         case TY_VALUE_BOOL: return left->as.b == right->as.b;
         case TY_VALUE_INT: return left->as.i == right->as.i;
         case TY_VALUE_FLOAT: return left->as.f == right->as.f;
+        case TY_VALUE_RANGE:
+            return left->as.range.start == right->as.range.start &&
+                   left->as.range.stop == right->as.range.stop &&
+                   left->as.range.step == right->as.range.step;
         case TY_VALUE_STRING:
-            return left->as.s.len == right->as.s.len && memcmp(left->as.s.data, right->as.s.data, left->as.s.len) == 0;
+            return left->as.s->len == right->as.s->len && memcmp(left->as.s->data, right->as.s->data, left->as.s->len) == 0;
         case TY_VALUE_LIST:
         case TY_VALUE_DICT:
         case TY_VALUE_FILE:
@@ -466,7 +616,28 @@ static int write_file_text(TyString path, TyString mode, TyString text) {
     return (wrote == text.len && close_rc == 0) ? 0 : -1;
 }
 
-static void pending_compiler_file_failure(const char *code, const TyString *path) {
+static int write_file_value_text(TyFileValue *file, TyString text, bool flush) {
+    if (!file || !file->path.data) return -1;
+    if (!file->stream) {
+        const char *mode = file->mode.data && strchr(file->mode.data, 'a') ? "ab" : "wb";
+        FILE *fp = fopen(file->path.data, mode);
+        if (!fp) return -1;
+        TyFileStream *stream = (TyFileStream *)calloc(1, sizeof(TyFileStream));
+        if (!stream) {
+            fclose(fp);
+            return -1;
+        }
+        stream->handle = fp;
+        stream->refcount = 1;
+        file->stream = stream;
+    }
+    FILE *fp = (FILE *)file->stream->handle;
+    if (!fp || (text.len > 0 && fwrite(text.data, 1, text.len, fp) != text.len)) return -1;
+    if (flush && fflush(fp) != 0) return -1;
+    return 0;
+}
+
+static void pending_compiler_file_failure(TyEvalContext *context, const char *code, const TyString *path) {
     char diagnostic[4096];
     snprintf(
         diagnostic,
@@ -475,7 +646,7 @@ static void pending_compiler_file_failure(const char *code, const TyString *path
         code ? code : "operation-failed",
         path && path->data ? path->data : ""
     );
-    pending_raise_set(ty_string_value(ty_string_from_cstr(diagnostic)));
+    pending_raise_set(context, ty_string_value(ty_string_from_cstr(diagnostic)));
 }
 
 static int read_file_text_at(TyFileValue *file, size_t max_len, bool has_max, TyValue *out, size_t *next_offset) {
@@ -614,6 +785,7 @@ static int eval_lambda_key(const TyExpr *lambda, TyFrame *frame, const TyValue *
     if (!lambda || lambda->kind != TY_EXPR_LAMBDA || !lambda->text.data || !item || !out) return -1;
     TyFrame lambda_frame;
     ty_frame_init(&lambda_frame, frame ? frame->globals : NULL);
+    lambda_frame.context = frame ? frame->context : NULL;
     char name[256];
     if (lambda->text.len + 1 > sizeof(name)) {
         ty_frame_free(&lambda_frame);
@@ -621,7 +793,7 @@ static int eval_lambda_key(const TyExpr *lambda, TyFrame *frame, const TyValue *
     }
     memcpy(name, lambda->text.data, lambda->text.len);
     name[lambda->text.len] = '\0';
-    if (ty_frame_set_local(&lambda_frame, name, ty_value_clone(item)) != 0) {
+    if (ty_frame_set_local(&lambda_frame, name, ty_value_retain(item)) != 0) {
         ty_frame_free(&lambda_frame);
         return -1;
     }
@@ -732,24 +904,24 @@ static int eval_tcp_write(const TyExpr *expr, TyFrame *frame, TyValue *out) {
         ty_value_free(&timeout);
         return -1;
     }
-    unsigned char *buf = bytes.as.list.len ? (unsigned char *)malloc(bytes.as.list.len) : NULL;
-    if (bytes.as.list.len && !buf) {
+    unsigned char *buf = bytes.as.list->len ? (unsigned char *)malloc(bytes.as.list->len) : NULL;
+    if (bytes.as.list->len && !buf) {
         ty_value_free(&handle);
         ty_value_free(&bytes);
         ty_value_free(&timeout);
         return -1;
     }
-    for (size_t i = 0; i < bytes.as.list.len; i++) {
-        if (bytes.as.list.items[i].kind != TY_VALUE_INT || bytes.as.list.items[i].as.i < 0 || bytes.as.list.items[i].as.i > 255) {
+    for (size_t i = 0; i < bytes.as.list->len; i++) {
+        if (bytes.as.list->items[i].kind != TY_VALUE_INT || bytes.as.list->items[i].as.i < 0 || bytes.as.list->items[i].as.i > 255) {
             free(buf);
             ty_value_free(&handle);
             ty_value_free(&bytes);
             ty_value_free(&timeout);
             return -1;
         }
-        buf[i] = (unsigned char)bytes.as.list.items[i].as.i;
+        buf[i] = (unsigned char)bytes.as.list->items[i].as.i;
     }
-    ssize_t sent = send((int)handle.as.i, buf, bytes.as.list.len, 0);
+    ssize_t sent = send((int)handle.as.i, buf, bytes.as.list->len, 0);
     free(buf);
     ty_value_free(&handle);
     ty_value_free(&bytes);
@@ -867,6 +1039,8 @@ static char *read_fd_all_and_close(int fd) {
 }
 
 static int eval_run_tool(const TyExpr *expr, TyFrame *frame, TyValue *out) {
+    static char cached_uname_machine[64];
+    static char cached_uname_system[64];
     TyValue cmd_value = ty_none();
     TyValue args_value = ty_none();
     if (ty_eval_expr(expr->children.items[0], frame, &cmd_value) != 0 ||
@@ -883,7 +1057,29 @@ static int eval_run_tool(const TyExpr *expr, TyFrame *frame, TyValue *out) {
         return -1;
     }
 
-    size_t argc = args_value.as.list.len + 1u;
+    /* Host discovery is queried repeatedly while emitting the self-hosted
+     * compiler. Cache the two immutable uname probes in the bootstrap process
+     * so generation does not fork a subprocess for every target lookup. */
+    if (strcmp(cmd.data, "uname") == 0 && args_value.as.list->len == 1 &&
+        args_value.as.list->items[0].kind == TY_VALUE_STRING) {
+        const char *arg = args_value.as.list->items[0].as.s->data;
+        char *cache = NULL;
+        if (arg && strcmp(arg, "-m") == 0) cache = cached_uname_machine;
+        if (arg && strcmp(arg, "-s") == 0) cache = cached_uname_system;
+        if (cache && cache[0] != '\0') {
+            TyValue result = ty_dict();
+            ty_dict_set(&result, "ok", ty_bool(true));
+            ty_dict_set(&result, "status", ty_int(0));
+            ty_dict_set(&result, "stdout", ty_string_value(ty_string_from_cstr(cache)));
+            ty_dict_set(&result, "stderr", ty_string_value(ty_string_from_cstr("")));
+            ty_value_free(&args_value);
+            ty_string_free(&cmd);
+            *out = result;
+            return 0;
+        }
+    }
+
+    size_t argc = args_value.as.list->len + 1u;
     char **argv = (char **)calloc(argc + 1u, sizeof(char *));
     if (!argv) {
         ty_string_free(&cmd);
@@ -891,8 +1087,8 @@ static int eval_run_tool(const TyExpr *expr, TyFrame *frame, TyValue *out) {
         return -1;
     }
     argv[0] = cmd.data;
-    for (size_t i = 0; i < args_value.as.list.len; i++) {
-        TyString arg = value_to_string(&args_value.as.list.items[i]);
+    for (size_t i = 0; i < args_value.as.list->len; i++) {
+        TyString arg = value_to_string(&args_value.as.list->items[i]);
         if (!arg.data) {
             for (size_t j = 1; j < i + 1; j++) free(argv[j]);
             free(argv);
@@ -939,6 +1135,20 @@ static int eval_run_tool(const TyExpr *expr, TyFrame *frame, TyValue *out) {
     char *stderr_text = read_fd_all_and_close(stderr_fd);
     if (!stdout_text) stdout_text = strdup("");
     if (!stderr_text) stderr_text = strdup("");
+    if (strcmp(cmd.data, "uname") == 0 && args_value.kind == TY_VALUE_LIST &&
+        args_value.as.list->len == 1 && args_value.as.list->items[0].kind == TY_VALUE_STRING &&
+        stdout_text) {
+        const char *arg = args_value.as.list->items[0].as.s->data;
+        char *cache = NULL;
+        if (arg && strcmp(arg, "-m") == 0) cache = cached_uname_machine;
+        if (arg && strcmp(arg, "-s") == 0) cache = cached_uname_system;
+        if (cache) {
+            size_t n = strlen(stdout_text);
+            if (n >= 64u) n = 63u;
+            memcpy(cache, stdout_text, n);
+            cache[n] = '\0';
+        }
+    }
     int exit_code = 127;
     if (pid > 0 && WIFEXITED(status)) exit_code = WEXITSTATUS(status);
     else if (pid > 0 && WIFSIGNALED(status)) exit_code = 128 + WTERMSIG(status);
@@ -1054,7 +1264,7 @@ static int eval_native_link(const TyExpr *expr, TyFrame *frame, TyValue *out) {
     snprintf(asm_path, asm_path_len, "%s.s", output_path.data);
     int ok = write_text_file_c(asm_path, asm_start) == 0;
     if (ok) {
-        char *argv[] = {"cc", asm_path, "-o", output_path.data, NULL};
+        char *argv[] = {"cc", asm_path, "-o", output_path.data, "-lm", NULL};
         ok = run_argv_status(argv) == 0;
     }
     free(asm_path);
@@ -1193,10 +1403,11 @@ static int ast_base(const char *kind, TyValue *out) {
     return 0;
 }
 
-static int ast_parameter_record(TyString name, bool has_default, TyValue default_value, TyValue *out) {
+static int ast_parameter_record(TyString name, bool vararg, bool has_default, TyValue default_value, TyValue *out) {
     TyValue record = ty_none();
     if (ast_base("parameter", &record) != 0 ||
         ast_set_string_span(&record, "name", name) != 0 ||
+        ast_set_owned(&record, "vararg", ty_bool(vararg)) != 0 ||
         ast_set_owned(&record, "has_default", ty_bool(has_default)) != 0 ||
         ast_set_owned(&record, "default", default_value) != 0) {
         ty_value_free(&record);
@@ -1291,7 +1502,15 @@ static const char *expr_op_text(TyTokenKind op) {
         case TY_TOKEN_MINUS: return "-";
         case TY_TOKEN_STAR: return "*";
         case TY_TOKEN_SLASH: return "/";
+        case TY_TOKEN_FLOOR: return "//";
+        case TY_TOKEN_POW: return "**";
         case TY_TOKEN_PERCENT: return "%";
+        case TY_TOKEN_AMP: return "&";
+        case TY_TOKEN_CARET: return "^";
+        case TY_TOKEN_PIPE: return "|";
+        case TY_TOKEN_LSHIFT: return "<<";
+        case TY_TOKEN_RSHIFT: return ">>";
+        case TY_TOKEN_TILDE: return "~";
         case TY_TOKEN_EQEQ: return "==";
         case TY_TOKEN_NE: return "!=";
         case TY_TOKEN_LT: return "<";
@@ -1347,6 +1566,24 @@ static int expr_to_ast_value(const TyExpr *expr, TyValue *out) {
             }
             if (ast_set_string_span(&dict, "name", expr->text) != 0 ||
                 ast_set_owned(&dict, "value", value) != 0) {
+                ty_value_free(&dict);
+                return -1;
+            }
+            *out = dict;
+            return 0;
+        }
+        case TY_EXPR_STARRED: {
+            TyValue value = ty_none();
+            TyValue dict;
+            if (expr_to_ast_value(expr->left, &value) != 0) {
+                ty_value_free(&value);
+                return -1;
+            }
+            if (ast_base("starred", &dict) != 0) {
+                ty_value_free(&value);
+                return -1;
+            }
+            if (ast_set_owned(&dict, "value", value) != 0) {
                 ty_value_free(&dict);
                 return -1;
             }
@@ -1591,9 +1828,9 @@ static TyTokenKind token_kind_from_name(const char *name) {
     TK("LPAREN", TY_TOKEN_LPAREN); TK("RPAREN", TY_TOKEN_RPAREN); TK("LBRACE", TY_TOKEN_LBRACE); TK("RBRACE", TY_TOKEN_RBRACE);
     TK("LBRACKET", TY_TOKEN_LBRACKET); TK("RBRACKET", TY_TOKEN_RBRACKET); TK("COMMA", TY_TOKEN_COMMA); TK("COLON", TY_TOKEN_COLON);
     TK("DOT", TY_TOKEN_DOT); TK("PLUS", TY_TOKEN_PLUS); TK("MINUS", TY_TOKEN_MINUS); TK("STAR", TY_TOKEN_STAR); TK("SLASH", TY_TOKEN_SLASH);
-    TK("PERCENT", TY_TOKEN_PERCENT); TK("PLUSEQ", TY_TOKEN_PLUSEQ); TK("EQ", TY_TOKEN_EQ); TK("EQEQ", TY_TOKEN_EQEQ); TK("NE", TY_TOKEN_NE);
+    TK("PERCENT", TY_TOKEN_PERCENT); TK("PLUSEQ", TY_TOKEN_PLUSEQ); TK("PIPE", TY_TOKEN_PIPE); TK("PIPEEQ", TY_TOKEN_PIPEEQ); TK("FLOOR", TY_TOKEN_FLOOR); TK("FLOOREQ", TY_TOKEN_FLOOREQ); TK("POW", TY_TOKEN_POW); TK("POWEQ", TY_TOKEN_POWEQ); TK("AMP", TY_TOKEN_AMP); TK("CARET", TY_TOKEN_CARET); TK("TILDE", TY_TOKEN_TILDE); TK("LSHIFT", TY_TOKEN_LSHIFT); TK("RSHIFT", TY_TOKEN_RSHIFT); TK("AMPEQ", TY_TOKEN_AMPEQ); TK("CARETEQ", TY_TOKEN_CARETEQ); TK("LSHIFTEQ", TY_TOKEN_LSHIFTEQ); TK("RSHIFTEQ", TY_TOKEN_RSHIFTEQ); TK("EQ", TY_TOKEN_EQ); TK("EQEQ", TY_TOKEN_EQEQ); TK("NE", TY_TOKEN_NE);
     TK("LT", TY_TOKEN_LT); TK("LE", TY_TOKEN_LE); TK("GT", TY_TOKEN_GT); TK("GE", TY_TOKEN_GE);
-    TK("KW_DEF", TY_TOKEN_KW_DEF); TK("KW_CLASS", TY_TOKEN_KW_CLASS); TK("KW_IF", TY_TOKEN_KW_IF); TK("KW_ELIF", TY_TOKEN_KW_ELIF);
+    TK("KW_DEF", TY_TOKEN_KW_DEF); TK("KW_DEL", TY_TOKEN_KW_DEL); TK("KW_CLASS", TY_TOKEN_KW_CLASS); TK("KW_IF", TY_TOKEN_KW_IF); TK("KW_ELIF", TY_TOKEN_KW_ELIF);
     TK("KW_ELSE", TY_TOKEN_KW_ELSE); TK("KW_WHILE", TY_TOKEN_KW_WHILE); TK("KW_FOR", TY_TOKEN_KW_FOR); TK("KW_IN", TY_TOKEN_KW_IN);
     TK("KW_RETURN", TY_TOKEN_KW_RETURN); TK("KW_RAISE", TY_TOKEN_KW_RAISE); TK("KW_TRY", TY_TOKEN_KW_TRY); TK("KW_EXCEPT", TY_TOKEN_KW_EXCEPT);
     TK("KW_FINALLY", TY_TOKEN_KW_FINALLY); TK("KW_WITH", TY_TOKEN_KW_WITH); TK("KW_AS", TY_TOKEN_KW_AS); TK("KW_AND", TY_TOKEN_KW_AND);
@@ -1607,18 +1844,18 @@ static TyTokenKind token_kind_from_name(const char *name) {
 static int token_list_from_value(const TyValue *value, TyTokenList *out, char ***owned_lexemes, size_t *owned_count) {
     if (!value || value->kind != TY_VALUE_LIST || !out || !owned_lexemes || !owned_count) return -1;
     memset(out, 0, sizeof(*out));
-    *owned_lexemes = (char **)calloc(value->as.list.len ? value->as.list.len : 1u, sizeof(char *));
+    *owned_lexemes = (char **)calloc(value->as.list->len ? value->as.list->len : 1u, sizeof(char *));
     *owned_count = 0;
     if (!*owned_lexemes) return -1;
-    out->items = (TyToken *)calloc(value->as.list.len ? value->as.list.len : 1u, sizeof(TyToken));
+    out->items = (TyToken *)calloc(value->as.list->len ? value->as.list->len : 1u, sizeof(TyToken));
     if (!out->items) {
         free(*owned_lexemes);
         *owned_lexemes = NULL;
         return -1;
     }
-    out->cap = value->as.list.len;
-    for (size_t i = 0; i < value->as.list.len; i++) {
-        const TyValue *token_value = &value->as.list.items[i];
+    out->cap = value->as.list->len;
+    for (size_t i = 0; i < value->as.list->len; i++) {
+        const TyValue *token_value = &value->as.list->items[i];
         if (token_value->kind != TY_VALUE_TOKEN_RECORD) return -1;
         char *lexeme = (char *)malloc(token_value->as.token.text.len + 1u);
         if (!lexeme) return -1;
@@ -1786,6 +2023,11 @@ static int native_parse_function(NativeAstParser *parser, TyValue *out) {
     }
     TyValue params = ty_list();
     while (parser->pos < parser->end && parser->tokens->items[parser->pos].kind != TY_TOKEN_RPAREN) {
+        bool vararg = false;
+        if (parser->tokens->items[parser->pos].kind == TY_TOKEN_STAR) {
+            vararg = true;
+            parser->pos++;
+        }
         if (parser->tokens->items[parser->pos].kind != TY_TOKEN_IDENTIFIER) {
             ty_value_free(&params);
             ty_string_free(&name);
@@ -1799,7 +2041,7 @@ static int native_parse_function(NativeAstParser *parser, TyValue *out) {
             TyValue def = ty_none();
             TyValue param = ty_none();
             if (native_parse_expr(parser, parser->pos, def_end, &def) != 0 ||
-                ast_parameter_record(param_name, true, def, &param) != 0 ||
+                ast_parameter_record(param_name, vararg, true, def, &param) != 0 ||
                 ty_list_append(&params, param) != 0) {
                 ty_string_free(&param_name);
                 ty_value_free(&param);
@@ -1810,7 +2052,7 @@ static int native_parse_function(NativeAstParser *parser, TyValue *out) {
             parser->pos = def_end;
         } else {
             TyValue param = ty_none();
-            if (ast_parameter_record(param_name, false, ty_none(), &param) != 0 ||
+            if (ast_parameter_record(param_name, vararg, false, ty_none(), &param) != 0 ||
                 ty_list_append(&params, param) != 0) {
                 ty_value_free(&param);
                 ty_string_free(&param_name);
@@ -2090,8 +2332,8 @@ static int native_assign_target_node(TyValue target, TyValue value, TyValue *out
     const TyValue *target_value = ty_dict_get_const(&target, "value");
     const char *name = "";
     if (kind && kind->kind == TY_VALUE_STRING && target_value && target_value->kind == TY_VALUE_STRING &&
-        strcmp(kind->as.s.data, "var") == 0) {
-        name = target_value->as.s.data;
+        strcmp(kind->as.s->data, "var") == 0) {
+        name = target_value->as.s->data;
     }
     if (ast_set_string(&dict, "name", name) != 0 ||
         ast_set_owned(&dict, "target", target) != 0 ||
@@ -2100,6 +2342,67 @@ static int native_assign_target_node(TyValue target, TyValue value, TyValue *out
         return -1;
     }
     *out = dict;
+    return 0;
+}
+
+static int native_finish_statement_guard(NativeAstParser *parser, TyValue statement,
+                                         size_t guard_pos, size_t line_end, TyValue *out) {
+    parser->pos = line_end;
+    if (guard_pos >= line_end) {
+        *out = statement;
+        return 0;
+    }
+    TyTokenKind guard_kind = parser->tokens->items[guard_pos].kind;
+    if (guard_pos + 1 >= line_end) {
+        native_record_failure(parser, guard_pos + 1);
+        ty_value_free(&statement);
+        return -1;
+    }
+    size_t nested_if = native_find_top_kind(parser->tokens, guard_pos + 1, line_end, TY_TOKEN_KW_IF);
+    size_t nested_unless = native_find_top_kind(parser->tokens, guard_pos + 1, line_end, TY_TOKEN_KW_UNLESS);
+    size_t nested_guard = nested_if < nested_unless ? nested_if : nested_unless;
+    if (nested_guard < line_end) {
+        parser->pos = nested_guard;
+        parser->failure_pos = nested_guard;
+        ty_value_free(&statement);
+        return -1;
+    }
+    TyValue condition = ty_none();
+    if (native_parse_expr(parser, guard_pos + 1, line_end, &condition) != 0) {
+        ty_value_free(&statement);
+        return -1;
+    }
+    if (guard_kind == TY_TOKEN_KW_UNLESS) {
+        TyValue negated = ty_none();
+        if (ast_base("unary", &negated) != 0 ||
+            ast_set_string(&negated, "op", "not") != 0 ||
+            ast_set_owned(&negated, "value", condition) != 0) {
+            ty_value_free(&condition);
+            ty_value_free(&negated);
+            ty_value_free(&statement);
+            return -1;
+        }
+        condition = negated;
+    }
+    TyValue body = ty_list();
+    TyValue elifs = ty_list();
+    TyValue else_body = ty_list();
+    TyValue guarded = ty_none();
+    if (ty_list_append(&body, statement) != 0 ||
+        ast_base("if", &guarded) != 0 ||
+        ast_set_owned(&guarded, "condition", condition) != 0 ||
+        ast_set_owned(&guarded, "body", body) != 0 ||
+        ast_set_owned(&guarded, "elifs", elifs) != 0 ||
+        ast_set_owned(&guarded, "else_body", else_body) != 0) {
+        ty_value_free(&statement);
+        ty_value_free(&condition);
+        ty_value_free(&body);
+        ty_value_free(&elifs);
+        ty_value_free(&else_body);
+        ty_value_free(&guarded);
+        return -1;
+    }
+    *out = guarded;
     return 0;
 }
 
@@ -2153,39 +2456,124 @@ static int native_parse_statement(NativeAstParser *parser, TyValue *out) {
     if (kind == TY_TOKEN_KW_FOR) return native_parse_for(parser, out);
     if (kind == TY_TOKEN_KW_WITH) return native_parse_with(parser, out);
     if (kind == TY_TOKEN_KW_TRY) return native_parse_try(parser, out);
+    size_t line_end = ty_tokens_line_end(parser->tokens, parser->pos, parser->end);
+    size_t guard_pos = native_find_top_kind(parser->tokens, parser->pos, line_end, TY_TOKEN_KW_IF);
+    size_t unless_pos = native_find_top_kind(parser->tokens, parser->pos, line_end, TY_TOKEN_KW_UNLESS);
+    if (unless_pos < guard_pos) guard_pos = unless_pos;
+    size_t statement_end = guard_pos < line_end ? guard_pos : line_end;
     if (kind == TY_TOKEN_KW_RAISE || kind == TY_TOKEN_KW_YIELD || kind == TY_TOKEN_KW_RETURN) {
         TyTokenKind stmt_kind = kind;
         parser->pos++;
-        size_t line_end = ty_tokens_line_end(parser->tokens, parser->pos, parser->end);
         TyValue value = ty_none();
-        if (parser->pos >= line_end && stmt_kind == TY_TOKEN_KW_RETURN) {
+        if (parser->pos >= statement_end && stmt_kind == TY_TOKEN_KW_RETURN) {
             if (ast_value_node("none", ty_none(), &value) != 0) return -1;
-        } else if (native_parse_expr(parser, parser->pos, line_end, &value) != 0) {
+        } else if (native_parse_expr(parser, parser->pos, statement_end, &value) != 0) {
             return -1;
         }
-        parser->pos = line_end;
         const char *node_kind = stmt_kind == TY_TOKEN_KW_RETURN ? "return" : (stmt_kind == TY_TOKEN_KW_RAISE ? "raise" : "yield");
         TyValue dict;
         if (ast_base(node_kind, &dict) != 0 || ast_set_owned(&dict, "value", value) != 0) {
             ty_value_free(&value); ty_value_free(&dict);
             return -1;
         }
-        *out = dict;
+        if (stmt_kind == TY_TOKEN_KW_YIELD && guard_pos < line_end) {
+            native_record_failure(parser, guard_pos);
+            ty_value_free(&dict);
+            return -1;
+        }
+        return native_finish_statement_guard(parser, dict, guard_pos, line_end, out);
+    }
+    if (kind == TY_TOKEN_IDENTIFIER && token_text_equals(&parser->tokens->items[parser->pos], "pass")) {
+        if (guard_pos < line_end) {
+            native_record_failure(parser, guard_pos);
+            return -1;
+        }
+        parser->pos++;
+        TyValue none_expr = ty_none();
+        TyValue statement = ty_none();
+        if (ast_value_node("none", ty_none(), &none_expr) != 0) return -1;
+        if (ast_base("expr", &statement) != 0) {
+            ty_value_free(&none_expr);
+            return -1;
+        }
+        if (ast_set_owned(&statement, "value", none_expr) != 0) {
+            ty_value_free(&statement);
+            return -1;
+        }
+        *out = statement;
         return 0;
     }
     if (kind == TY_TOKEN_KW_CONTINUE) {
         parser->pos++;
-        return ast_base("continue", out);
+        TyValue statement = ty_none();
+        if (ast_base("continue", &statement) != 0) return -1;
+        return native_finish_statement_guard(parser, statement, guard_pos, line_end, out);
     }
     if (kind == TY_TOKEN_KW_BREAK) {
         parser->pos++;
-        return ast_base("break", out);
+        TyValue statement = ty_none();
+        if (ast_base("break", &statement) != 0) return -1;
+        return native_finish_statement_guard(parser, statement, guard_pos, line_end, out);
     }
-    size_t line_end = ty_tokens_line_end(parser->tokens, parser->pos, parser->end);
-    size_t eq_pos = native_find_top_kind(parser->tokens, parser->pos, line_end, TY_TOKEN_EQ);
-    size_t plus_eq_pos = native_find_top_kind(parser->tokens, parser->pos, line_end, TY_TOKEN_PLUSEQ);
-    if (plus_eq_pos == line_end) {
-        for (size_t i = parser->pos; i + 1 < line_end; i++) {
+    if (kind == TY_TOKEN_KW_DEL) {
+        TyValue target = ty_none();
+        if (native_parse_expr(parser, parser->pos + 1, statement_end, &target) != 0) return -1;
+        const TyValue *target_kind = ty_dict_get_const(&target, "kind");
+        const char *helper_name = NULL;
+        const char *receiver_name = NULL;
+        if (target_kind && target_kind->kind == TY_VALUE_STRING && target_kind->as.s->data && strcmp(target_kind->as.s->data, "index") == 0) {
+            helper_name = "__tyrion_delete_index";
+            receiver_name = "receiver";
+        } else if (target_kind && target_kind->kind == TY_VALUE_STRING && target_kind->as.s->data && strcmp(target_kind->as.s->data, "slice") == 0) {
+            helper_name = "__tyrion_delete_slice";
+            receiver_name = "receiver";
+        } else {
+            ty_value_free(&target);
+            native_record_failure(parser, parser->pos);
+            return -1;
+        }
+        const TyValue *receiver = ty_dict_get_const(&target, receiver_name);
+        TyValue callee = ty_none();
+        TyValue args = ty_list();
+        TyValue call = ty_none();
+        TyValue statement = ty_none();
+        if (!receiver || ast_var_node(ty_string_from_cstr(helper_name), &callee) != 0 ||
+            ty_list_append(&args, ty_value_clone(receiver)) != 0) {
+            ty_value_free(&target); ty_value_free(&callee); ty_value_free(&args);
+            return -1;
+        }
+        const TyValue *first = ty_dict_get_const(&target, strcmp(helper_name, "__tyrion_delete_index") == 0 ? "index" : "start");
+        if (!first || ty_list_append(&args, ty_value_clone(first)) != 0) {
+            ty_value_free(&target); ty_value_free(&callee); ty_value_free(&args);
+            return -1;
+        }
+        if (strcmp(helper_name, "__tyrion_delete_slice") == 0) {
+            const TyValue *stop = ty_dict_get_const(&target, "stop");
+            if (!stop || ty_list_append(&args, ty_value_clone(stop)) != 0) {
+                ty_value_free(&target); ty_value_free(&callee); ty_value_free(&args);
+                return -1;
+            }
+        }
+        if (ast_call_node("call", callee, NULL, args, &call) != 0 ||
+            native_assign_target_node(ty_value_clone(receiver), call, &statement) != 0) {
+            ty_value_free(&target); ty_value_free(&callee); ty_value_free(&args); ty_value_free(&call); ty_value_free(&statement);
+            return -1;
+        }
+        ty_value_free(&target);
+        parser->pos = line_end;
+        return native_finish_statement_guard(parser, statement, guard_pos, line_end, out);
+    }
+    size_t eq_pos = native_find_top_kind(parser->tokens, parser->pos, statement_end, TY_TOKEN_EQ);
+    size_t plus_eq_pos = native_find_top_kind(parser->tokens, parser->pos, statement_end, TY_TOKEN_PLUSEQ);
+    size_t floor_eq_pos = native_find_top_kind(parser->tokens, parser->pos, statement_end, TY_TOKEN_FLOOREQ);
+    size_t pow_eq_pos = native_find_top_kind(parser->tokens, parser->pos, statement_end, TY_TOKEN_POWEQ);
+    size_t pipe_eq_pos = native_find_top_kind(parser->tokens, parser->pos, statement_end, TY_TOKEN_PIPEEQ);
+    size_t amp_eq_pos = native_find_top_kind(parser->tokens, parser->pos, statement_end, TY_TOKEN_AMPEQ);
+    size_t caret_eq_pos = native_find_top_kind(parser->tokens, parser->pos, statement_end, TY_TOKEN_CARETEQ);
+    size_t lshift_eq_pos = native_find_top_kind(parser->tokens, parser->pos, statement_end, TY_TOKEN_LSHIFTEQ);
+    size_t rshift_eq_pos = native_find_top_kind(parser->tokens, parser->pos, statement_end, TY_TOKEN_RSHIFTEQ);
+    if (plus_eq_pos == statement_end) {
+        for (size_t i = parser->pos; i + 1 < statement_end; i++) {
             if (parser->tokens->items[i].kind == TY_TOKEN_PLUS && parser->tokens->items[i + 1].kind == TY_TOKEN_EQ) {
                 plus_eq_pos = i;
                 break;
@@ -2193,7 +2581,14 @@ static int native_parse_statement(NativeAstParser *parser, TyValue *out) {
         }
     }
     size_t assign_pos = eq_pos < plus_eq_pos ? eq_pos : plus_eq_pos;
-    if (assign_pos < line_end) {
+    if (floor_eq_pos < assign_pos) assign_pos = floor_eq_pos;
+    if (pow_eq_pos < assign_pos) assign_pos = pow_eq_pos;
+    if (pipe_eq_pos < assign_pos) assign_pos = pipe_eq_pos;
+    if (amp_eq_pos < assign_pos) assign_pos = amp_eq_pos;
+    if (caret_eq_pos < assign_pos) assign_pos = caret_eq_pos;
+    if (lshift_eq_pos < assign_pos) assign_pos = lshift_eq_pos;
+    if (rshift_eq_pos < assign_pos) assign_pos = rshift_eq_pos;
+    if (assign_pos < statement_end) {
         TyValue target = ty_none();
         size_t comma_pos = native_find_top_kind(parser->tokens, parser->pos, assign_pos, TY_TOKEN_COMMA);
         if (comma_pos < assign_pos &&
@@ -2230,9 +2625,9 @@ static int native_parse_statement(NativeAstParser *parser, TyValue *out) {
             return -1;
         }
         size_t rhs_start = assign_pos + 1;
-        if (plus_eq_pos < line_end && parser->tokens->items[plus_eq_pos].kind == TY_TOKEN_PLUS) rhs_start = assign_pos + 2;
+        if (plus_eq_pos < statement_end && parser->tokens->items[plus_eq_pos].kind == TY_TOKEN_PLUS) rhs_start = assign_pos + 2;
         TyValue value = ty_none();
-        if (native_parse_expr(parser, rhs_start, line_end, &value) != 0) {
+        if (native_parse_expr(parser, rhs_start, statement_end, &value) != 0) {
             ty_value_free(&target);
             return -1;
         }
@@ -2245,22 +2640,83 @@ static int native_parse_statement(NativeAstParser *parser, TyValue *out) {
             }
             value = plus;
         }
-        parser->pos = line_end;
-        return native_assign_target_node(target, value, out);
+        if (assign_pos == floor_eq_pos) {
+            TyValue target_copy = ty_value_clone(&target);
+            TyValue floor_value = ty_none();
+            if (ast_binary_node("//", target_copy, value, &floor_value) != 0) {
+                ty_value_free(&target);
+                return -1;
+            }
+            value = floor_value;
+        }
+        if (assign_pos == pow_eq_pos) {
+            TyValue target_copy = ty_value_clone(&target);
+            TyValue pow_value = ty_none();
+            if (ast_binary_node("**", target_copy, value, &pow_value) != 0) {
+                ty_value_free(&target);
+                return -1;
+            }
+            value = pow_value;
+        }
+        if (assign_pos == pipe_eq_pos) {
+            TyValue union_value = ty_none();
+            TyValue target_copy = ty_value_clone(&target);
+            if (ast_binary_node("|", target_copy, value, &union_value) != 0) {
+                ty_value_free(&target); ty_value_free(&union_value);
+                return -1;
+            }
+            value = union_value;
+        }
+        if (assign_pos == amp_eq_pos || assign_pos == caret_eq_pos ||
+            assign_pos == lshift_eq_pos || assign_pos == rshift_eq_pos) {
+            const char *operator_text = "&";
+            if (assign_pos == caret_eq_pos) operator_text = "^";
+            else if (assign_pos == lshift_eq_pos) operator_text = "<<";
+            else if (assign_pos == rshift_eq_pos) operator_text = ">>";
+            TyValue target_copy = ty_value_clone(&target);
+            TyValue bitwise_value = ty_none();
+            if (ast_binary_node(operator_text, target_copy, value, &bitwise_value) != 0) {
+                ty_value_free(&target); ty_value_free(&bitwise_value);
+                return -1;
+            }
+            value = bitwise_value;
+        }
+        TyValue statement = ty_none();
+        const TyValue *target_kind = ty_dict_get_const(&target, "kind");
+        if (target_kind && target_kind->kind == TY_VALUE_STRING && target_kind->as.s->data && strcmp(target_kind->as.s->data, "slice") == 0) {
+            const TyValue *receiver = ty_dict_get_const(&target, "receiver");
+            const TyValue *slice_start = ty_dict_get_const(&target, "start");
+            const TyValue *slice_stop = ty_dict_get_const(&target, "stop");
+            TyValue callee = ty_none();
+            TyValue args = ty_list();
+            TyValue call = ty_none();
+            if (!receiver || !slice_start || !slice_stop || ast_var_node(ty_string_from_cstr("__tyrion_assign_slice"), &callee) != 0 ||
+                ty_list_append(&args, ty_value_clone(receiver)) != 0 ||
+                ty_list_append(&args, ty_value_clone(slice_start)) != 0 ||
+                ty_list_append(&args, ty_value_clone(slice_stop)) != 0 ||
+                ty_list_append(&args, value) != 0 ||
+                ast_call_node("call", callee, NULL, args, &call) != 0 ||
+                native_assign_target_node(ty_value_clone(receiver), call, &statement) != 0) {
+                ty_value_free(&target); ty_value_free(&callee); ty_value_free(&args); ty_value_free(&call); ty_value_free(&statement);
+                return -1;
+            }
+            ty_value_free(&target);
+            return native_finish_statement_guard(parser, statement, guard_pos, line_end, out);
+        }
+        if (native_assign_target_node(target, value, &statement) != 0) return -1;
+        return native_finish_statement_guard(parser, statement, guard_pos, line_end, out);
     }
     TyValue expr_value = ty_none();
     TyValue dict;
-    if (native_parse_expr(parser, parser->pos, line_end, &expr_value) != 0 || ast_base("expr", &dict) != 0) {
+    if (native_parse_expr(parser, parser->pos, statement_end, &expr_value) != 0 || ast_base("expr", &dict) != 0) {
         ty_value_free(&expr_value);
         return -1;
     }
-    parser->pos = line_end;
     if (ast_set_owned(&dict, "value", expr_value) != 0) {
         ty_value_free(&dict);
         return -1;
     }
-    *out = dict;
-    return 0;
+    return native_finish_statement_guard(parser, dict, guard_pos, line_end, out);
 }
 
 static int eval_native_parse_program(const TyExpr *expr, TyFrame *frame, TyValue *out) {
@@ -2289,21 +2745,21 @@ static int eval_native_parse_program(const TyExpr *expr, TyFrame *frame, TyValue
     }
     if (rc == 0) {
         const TyValue *program_items = ty_dict_get_const(&program, "items");
-        for (size_t i = 0; program_items && i < program_items->as.list.len; i++) {
-            const TyValue *item = &program_items->as.list.items[i];
+        for (size_t i = 0; program_items && i < program_items->as.list->len; i++) {
+            const TyValue *item = &program_items->as.list->items[i];
             const TyValue *item_kind = item->kind == TY_VALUE_AST_RECORD ? ty_dict_get_const(item, "kind") : NULL;
             const TyValue *item_name = item->kind == TY_VALUE_AST_RECORD ? ty_dict_get_const(item, "name") : NULL;
             if (!item_kind || item_kind->kind != TY_VALUE_STRING ||
-                item_kind->as.s.len != strlen("function") ||
-                memcmp(item_kind->as.s.data, "function", strlen("function")) != 0 ||
-                !item_name || item_name->kind != TY_VALUE_STRING || !item_name->as.s.data) {
+                item_kind->as.s->len != strlen("function") ||
+                memcmp(item_kind->as.s->data, "function", strlen("function")) != 0 ||
+                !item_name || item_name->kind != TY_VALUE_STRING || !item_name->as.s->data) {
                 continue;
             }
-            size_t key_len = strlen("@fn:") + item_name->as.s.len;
+            size_t key_len = strlen("@fn:") + item_name->as.s->len;
             char *key = (char *)malloc(key_len + 1);
             if (!key) { rc = -1; break; }
             memcpy(key, "@fn:", strlen("@fn:"));
-            memcpy(key + strlen("@fn:"), item_name->as.s.data, item_name->as.s.len);
+            memcpy(key + strlen("@fn:"), item_name->as.s->data, item_name->as.s->len);
             key[key_len] = '\0';
             if (i > INT64_MAX || ty_dict_set(&program, key, ty_int((int64_t)i)) != 0) rc = -1;
             free(key);
@@ -2329,7 +2785,7 @@ static int eval_native_parse_program(const TyExpr *expr, TyFrame *frame, TyValue
             failure ? failure->column : 0u,
             failure ? ty_token_kind_name(failure->kind) : "UNKNOWN"
         );
-        pending_raise_set(ty_string_value(ty_string_from_cstr(diagnostic)));
+        pending_raise_set(frame ? frame->context : NULL, ty_string_value(ty_string_from_cstr(diagnostic)));
         ty_value_free(&items);
         ty_value_free(&program);
     }
@@ -2338,7 +2794,7 @@ static int eval_native_parse_program(const TyExpr *expr, TyFrame *frame, TyValue
     return rc;
 }
 
-static const TyValue *program_value_find_function_const(const TyValue *program, const TyString *name) {
+static const TyValue *program_value_find_function_const(const TyValue *program, const TyValueString *name) {
     if (!program || program->kind != TY_VALUE_AST_RECORD || !name || !name->data) return NULL;
     const TyValue *items = ty_dict_get_const(program, "items");
     if (!items || items->kind != TY_VALUE_LIST) return NULL;
@@ -2351,24 +2807,24 @@ static const TyValue *program_value_find_function_const(const TyValue *program, 
     const TyValue *indexed = ty_dict_get_const(program, key);
     free(key);
     if (indexed && indexed->kind == TY_VALUE_INT && indexed->as.i >= 0 &&
-        (uint64_t)indexed->as.i < items->as.list.len) {
-        const TyValue *candidate = &items->as.list.items[(size_t)indexed->as.i];
+        (uint64_t)indexed->as.i < items->as.list->len) {
+        const TyValue *candidate = &items->as.list->items[(size_t)indexed->as.i];
         if (candidate->kind == TY_VALUE_AST_RECORD) return candidate;
         return NULL;
     }
-    for (size_t i = 0; i < items->as.list.len; i++) {
-        const TyValue *item = &items->as.list.items[i];
+    for (size_t i = 0; i < items->as.list->len; i++) {
+        const TyValue *item = &items->as.list->items[i];
         if (!item || item->kind != TY_VALUE_AST_RECORD) continue;
         const TyValue *kind = ty_dict_get_const(item, "kind");
         const TyValue *item_name = ty_dict_get_const(item, "name");
         if (!kind || kind->kind != TY_VALUE_STRING ||
             !item_name || item_name->kind != TY_VALUE_STRING ||
-            kind->as.s.len != strlen("function") ||
-            memcmp(kind->as.s.data ? kind->as.s.data : "", "function", strlen("function")) != 0 ||
-            item_name->as.s.len != name->len) {
+            kind->as.s->len != strlen("function") ||
+            memcmp(kind->as.s->data ? kind->as.s->data : "", "function", strlen("function")) != 0 ||
+            item_name->as.s->len != name->len) {
             continue;
         }
-        if (memcmp(item_name->as.s.data ? item_name->as.s.data : "", name->data, name->len) == 0) {
+        if (memcmp(item_name->as.s->data ? item_name->as.s->data : "", name->data, name->len) == 0) {
             return item;
         }
     }
@@ -2379,18 +2835,18 @@ static bool ast_value_is_canonical(const TyValue *value, size_t depth) {
     if (!value || depth > 256) return false;
     if (value->kind == TY_VALUE_DICT) return false;
     if (value->kind == TY_VALUE_LIST) {
-        for (size_t i = 0; i < value->as.list.len; i++) {
-            if (!ast_value_is_canonical(&value->as.list.items[i], depth + 1)) return false;
+        for (size_t i = 0; i < value->as.list->len; i++) {
+            if (!ast_value_is_canonical(&value->as.list->items[i], depth + 1)) return false;
         }
         return true;
     }
     if (value->kind != TY_VALUE_AST_RECORD) return true;
     const TyValue *kind = ty_dict_get_const(value, "kind");
     const TyValue *items = ty_dict_get_const(value, "items");
-    if (!kind || kind->kind != TY_VALUE_STRING || !kind->as.s.data ||
+    if (!kind || kind->kind != TY_VALUE_STRING || !kind->as.s->data ||
         !items || items->kind != TY_VALUE_LIST) return false;
-    for (size_t i = 0; i < value->as.dict.len; i++) {
-        const TyValue *field = value->as.dict.items[i].value;
+    for (size_t i = 0; i < value->as.dict->len; i++) {
+        const TyValue *field = value->as.dict->items[i].value;
         if (!field || !ast_value_is_canonical(field, depth + 1)) return false;
     }
     return true;
@@ -2401,8 +2857,8 @@ static bool program_value_is_canonical(const TyValue *program) {
     const TyValue *kind = ty_dict_get_const(program, "kind");
     const TyValue *items = ty_dict_get_const(program, "items");
     const TyValue *canonical = ty_dict_get_const(program, "@canonical");
-    if (!kind || kind->kind != TY_VALUE_STRING || kind->as.s.len != strlen("program") ||
-        memcmp(kind->as.s.data ? kind->as.s.data : "", "program", strlen("program")) != 0 ||
+    if (!kind || kind->kind != TY_VALUE_STRING || kind->as.s->len != strlen("program") ||
+        memcmp(kind->as.s->data ? kind->as.s->data : "", "program", strlen("program")) != 0 ||
         !items || items->kind != TY_VALUE_LIST ||
         !canonical || canonical->kind != TY_VALUE_BOOL || !canonical->as.b) return false;
     return true;
@@ -2422,7 +2878,7 @@ static int eval_native_program_has_function(const TyExpr *expr, TyFrame *frame, 
         ty_value_free(&name);
         return -1;
     }
-    bool found = program_value_find_function_const(&program, &name.as.s) != NULL;
+    bool found = program_value_find_function_const(&program, name.as.s) != NULL;
     ty_value_free(&program);
     ty_value_free(&name);
     *out = ty_bool(found);
@@ -2443,18 +2899,12 @@ static int eval_native_program_find_function(const TyExpr *expr, TyFrame *frame,
         ty_value_free(&name);
         return -1;
     }
-    bool may_borrow_result = program.borrowed;
     const TyValue *found = NULL;
     if (name.kind == TY_VALUE_STRING) {
-        found = program_value_find_function_const(&program, &name.as.s);
+        found = program_value_find_function_const(&program, name.as.s);
     }
     if (found) {
-        if (may_borrow_result) {
-            *out = *found;
-            out->borrowed = true;
-        } else {
-            *out = ty_value_clone(found);
-        }
+        *out = ty_value_retain(found);
         ty_value_free(&program);
         ty_value_free(&name);
         return 0;
@@ -2468,10 +2918,216 @@ static int eval_native_program_find_function(const TyExpr *expr, TyFrame *frame,
     return -1;
 }
 
+static int invoke_lambda_value(const TyValue *callable, TyFrame *frame, TyValue *args, size_t argc, TyValue *out) {
+    if (!callable || callable->kind != TY_VALUE_LAMBDA || !frame || !out || argc != 1) return -1;
+    TyFrame lambda_frame;
+    ty_frame_init(&lambda_frame, frame->globals);
+    lambda_frame.context = frame->context;
+    char param[256];
+    if (callable->as.lambda.param.len + 1 > sizeof(param)) {
+        ty_frame_free(&lambda_frame);
+        return -1;
+    }
+    memcpy(param, callable->as.lambda.param.data, callable->as.lambda.param.len);
+    param[callable->as.lambda.param.len] = '\0';
+    TyValue argument = ty_value_retain(&args[0]);
+    if (args[0].kind != TY_VALUE_NONE && argument.kind == TY_VALUE_NONE) {
+        ty_frame_free(&lambda_frame);
+        return -1;
+    }
+    if (ty_frame_set_local(&lambda_frame, param, argument) != 0) {
+        ty_frame_free(&lambda_frame);
+        return -1;
+    }
+    int rc = ty_eval_expr(callable->as.lambda.body, &lambda_frame, out);
+    ty_frame_free(&lambda_frame);
+    return rc;
+}
+
+static int invoke_callable_expr(const TyExpr *callable_expr, TyFrame *frame, TyValue *args, size_t argc, TyValue *out) {
+    if (!callable_expr || !frame || !out) return -1;
+    if (callable_expr->kind == TY_EXPR_LAMBDA) {
+        TyValue callable = ty_none();
+        if (ty_eval_expr(callable_expr, frame, &callable) != 0) return -1;
+        int rc = invoke_lambda_value(&callable, frame, args, argc, out);
+        ty_value_free(&callable);
+        return rc;
+    }
+    char name[256];
+    if (!expr_var_name_copy(callable_expr, name, sizeof(name))) return -1;
+    const TyValue *bound = ty_frame_lookup_const(frame, name);
+    if (bound && bound->kind == TY_VALUE_LAMBDA) return invoke_lambda_value(bound, frame, args, argc, out);
+    if (frame->context && frame->context->program && ty_program_find_function(frame->context->program, name)) {
+        return execute_function_with_args(frame->context, name, args, argc, out);
+    }
+    return -1;
+}
+
 static int eval_call(const TyExpr *expr, TyFrame *frame, TyValue *out) {
+    TyEvalContext *context = frame ? frame->context : NULL;
+    if (expr_var_name_is(expr->left, "filter") && expr->children.len == 2 &&
+        context && context->tokens && context->program && context->statements) {
+        const TyExpr *callback_expr = expr->children.items[0];
+        TyValue iterable = ty_none();
+        if (ty_eval_expr(expr->children.items[1], frame, &iterable) != 0 || iterable.kind != TY_VALUE_LIST) {
+            ty_value_free(&iterable);
+            return -1;
+        }
+        bool callback_none = callback_expr->kind == TY_EXPR_NONE;
+        TyValue result = ty_list();
+        for (size_t i = 0; i < iterable.as.list->len; i++) {
+            bool keep = false;
+            if (callback_none) {
+                keep = ty_value_truthy(&iterable.as.list->items[i]);
+            } else {
+                TyValue argument = ty_value_clone(&iterable.as.list->items[i]);
+                TyValue selected = ty_none();
+                int rc = invoke_callable_expr(callback_expr, frame, &argument, 1, &selected);
+                ty_value_free(&argument);
+                if (rc != 0) { ty_value_free(&selected); ty_value_free(&iterable); ty_value_free(&result); return -1; }
+                keep = ty_value_truthy(&selected);
+                ty_value_free(&selected);
+            }
+            if (keep && ty_list_append(&result, ty_value_clone(&iterable.as.list->items[i])) != 0) {
+                ty_value_free(&iterable); ty_value_free(&result); return -1;
+            }
+        }
+        ty_value_free(&iterable);
+        *out = result;
+        return 0;
+    }
+    if (expr_var_name_is(expr->left, "map") && expr->children.len >= 2 &&
+        context && context->tokens && context->program && context->statements) {
+        const TyExpr *callback_expr = expr->children.items[0];
+        TyValue *sources = NULL;
+        size_t source_count = 0;
+        size_t source_cap = 0;
+        for (size_t i = 1; i < expr->children.len; i++) {
+            TyValue value = ty_none();
+            const TyExpr *child = expr->children.items[i];
+            if (ty_eval_expr(child->kind == TY_EXPR_STARRED ? child->left : child, frame, &value) != 0) {
+                for (size_t j = 0; j < source_count; j++) ty_value_free(&sources[j]);
+                free(sources);
+                return -1;
+            }
+            if (child->kind == TY_EXPR_STARRED) {
+                if (value.kind != TY_VALUE_LIST) { ty_value_free(&value); goto map_fail; }
+                for (size_t j = 0; j < value.as.list->len; j++) {
+                    if (source_count == source_cap) {
+                        size_t next = source_cap == 0 ? 4 : source_cap * 2;
+                        TyValue *grown = (TyValue *)realloc(sources, next * sizeof(TyValue));
+                        if (!grown) { ty_value_free(&value); goto map_fail; }
+                        sources = grown; source_cap = next;
+                    }
+                    sources[source_count++] = ty_value_clone(&value.as.list->items[j]);
+                }
+                ty_value_free(&value);
+            } else {
+                if (source_count == source_cap) {
+                    size_t next = source_cap == 0 ? 4 : source_cap * 2;
+                    TyValue *grown = (TyValue *)realloc(sources, next * sizeof(TyValue));
+                    if (!grown) { ty_value_free(&value); goto map_fail; }
+                    sources = grown; source_cap = next;
+                }
+                sources[source_count++] = value;
+            }
+        }
+        if (source_count == 0) goto map_fail;
+        size_t limit = SIZE_MAX;
+        for (size_t i = 0; i < source_count; i++) {
+            if (sources[i].kind != TY_VALUE_LIST) goto map_fail;
+            if (sources[i].as.list->len < limit) limit = sources[i].as.list->len;
+        }
+        TyValue result = ty_list();
+        for (size_t row = 0; row < limit; row++) {
+            TyValue *args = (TyValue *)calloc(source_count, sizeof(TyValue));
+            if (!args) { ty_value_free(&result); goto map_fail; }
+            for (size_t i = 0; i < source_count; i++) args[i] = ty_value_clone(&sources[i].as.list->items[row]);
+            TyValue mapped = ty_none();
+            int rc = invoke_callable_expr(callback_expr, frame, args, source_count, &mapped);
+            for (size_t i = 0; i < source_count; i++) ty_value_free(&args[i]);
+            free(args);
+            if (rc != 0 || ty_list_append(&result, mapped) != 0) { ty_value_free(&mapped); ty_value_free(&result); goto map_fail; }
+        }
+        for (size_t i = 0; i < source_count; i++) ty_value_free(&sources[i]);
+        free(sources);
+        *out = result;
+        return 0;
+map_fail:
+        for (size_t i = 0; i < source_count; i++) ty_value_free(&sources[i]);
+        free(sources);
+        return -1;
+    }
+    if (expr_var_name_is(expr->left, "__tyrion_dict_union") && expr->children.len == 2) {
+        TyValue left = ty_none();
+        TyValue right = ty_none();
+        if (ty_eval_expr(expr->children.items[0], frame, &left) != 0 ||
+            ty_eval_expr(expr->children.items[1], frame, &right) != 0 ||
+            ((left.kind != TY_VALUE_DICT || right.kind != TY_VALUE_DICT) &&
+             (left.kind != TY_VALUE_INT || right.kind != TY_VALUE_INT))) {
+            ty_value_free(&left); ty_value_free(&right); return -1;
+        }
+        if (left.kind == TY_VALUE_INT && right.kind == TY_VALUE_INT) {
+            *out = ty_int(left.as.i | right.as.i);
+            ty_value_free(&left); ty_value_free(&right);
+            return 0;
+        }
+        TyValue result = ty_dict();
+        for (size_t pass = 0; pass < 2; pass++) {
+            TyValue *source = pass == 0 ? &left : &right;
+            for (size_t i = 0; i < source->as.dict->len; i++) {
+                TyDictEntry *entry = &source->as.dict->items[i];
+                if (ty_dict_set(&result, entry->key.data, ty_value_clone(entry->value)) != 0) {
+                    ty_value_free(&left); ty_value_free(&right); ty_value_free(&result); return -1;
+                }
+            }
+        }
+        ty_value_free(&left); ty_value_free(&right); *out = result; return 0;
+    }
+    if (expr_var_name_is(expr->left, "__tyrion_dict_fromkeys") &&
+        (expr->children.len == 1 || expr->children.len == 2)) {
+        TyValue keys = ty_none();
+        TyValue value = ty_none();
+        if (ty_eval_expr(expr->children.items[0], frame, &keys) != 0) { ty_value_free(&keys); return -1; }
+        if (expr->children.len == 2 && ty_eval_expr(expr->children.items[1], frame, &value) != 0) { ty_value_free(&keys); ty_value_free(&value); return -1; }
+        TyValue result = ty_dict();
+        if (keys.kind == TY_VALUE_LIST) {
+            for (size_t i = 0; i < keys.as.list->len; i++) {
+                if (keys.as.list->items[i].kind != TY_VALUE_STRING || ty_dict_set(&result, keys.as.list->items[i].as.s->data, ty_value_clone(&value)) != 0) { ty_value_free(&keys); ty_value_free(&value); ty_value_free(&result); return -1; }
+            }
+        }
+        ty_value_free(&keys); ty_value_free(&value); *out = result; return 0;
+    }
     if (expr_var_name_is(expr->left, "__tyrion_native_ast_builder_create") && expr->children.len == 0) {
         *out = ty_ast_builder_value();
         return out->kind == TY_VALUE_AST_BUILDER ? 0 : -1;
+    }
+    if (expr_var_name_is(expr->left, "__tyrion_native_cache_encode") && expr->children.len == 1) {
+        TyValue value = ty_none();
+        TyString encoded;
+        if (getenv("TYRION_AST_CACHE_STATS")) fprintf(stderr, "ast-cache encode\n");
+        if (ty_eval_expr(expr->children.items[0], frame, &value) != 0 || ty_cache_encode_value(&value, &encoded) != 0) {
+            ty_value_free(&value);
+            return -1;
+        }
+        ty_value_free(&value);
+        *out = ty_string_value(encoded);
+        return 0;
+    }
+    if (expr_var_name_is(expr->left, "__tyrion_native_cache_decode") && expr->children.len == 1) {
+        TyValue value = ty_none();
+        TyValue decoded = ty_none();
+        if (getenv("TYRION_AST_CACHE_STATS")) fprintf(stderr, "ast-cache decode\n");
+        TyString encoded = value_string_span(&value);
+        if (ty_eval_expr(expr->children.items[0], frame, &value) != 0 || value.kind != TY_VALUE_STRING ||
+            (encoded = value_string_span(&value), ty_cache_decode_value(&encoded, &decoded) != 0)) {
+            ty_value_free(&value);
+            ty_value_free(&decoded);
+            return -1;
+        }
+        ty_value_free(&value);
+        *out = decoded;
+        return 0;
     }
     if (expr_var_name_is(expr->left, "__tyrion_native_ast_builder_len") && expr->children.len == 2) {
         TyValue builder = ty_none();
@@ -2582,7 +3238,7 @@ static int eval_call(const TyExpr *expr, TyFrame *frame, TyValue *out) {
         *out = ty_ast_builder_token_field(
             &builder,
             index.as.i,
-            field.as.s.data ? field.as.s.data : ""
+            field.as.s->data ? field.as.s->data : ""
         );
         ty_value_free(&builder);
         ty_value_free(&index);
@@ -2610,7 +3266,7 @@ static int eval_call(const TyExpr *expr, TyFrame *frame, TyValue *out) {
         TyString diagnostic_path = ty_string_copy(path.data, path.len);
         *out = ty_writer_open(path);
         if (out->kind != TY_VALUE_WRITER) {
-            pending_compiler_file_failure("write-failed", &diagnostic_path);
+            pending_compiler_file_failure(frame ? frame->context : NULL, "write-failed", &diagnostic_path);
             ty_string_free(&diagnostic_path);
             return -1;
         }
@@ -2636,7 +3292,7 @@ static int eval_call(const TyExpr *expr, TyFrame *frame, TyValue *out) {
          * production compiler builds pass a TY_VALUE_WRITER and stream below.
          */
         if (writer.kind == TY_VALUE_STRING) {
-            return eval_binary(TY_TOKEN_PLUS, writer, text_value, out);
+            return eval_binary(frame ? frame->context : NULL, TY_TOKEN_PLUS, writer, text_value, out);
         }
         TyString text = value_to_string(&text_value);
         ty_value_free(&text_value);
@@ -2947,40 +3603,309 @@ static int eval_call(const TyExpr *expr, TyFrame *frame, TyValue *out) {
         expr->children.len == 1) {
         return eval_tcp_close(expr, frame, out);
     }
-    if (expr_var_name_is(expr->left, "print")) {
+    if (expr_var_name_is(expr->left, "input")) {
         for (size_t i = 0; i < expr->children.len; i++) {
-            TyValue arg = ty_none();
-            if (ty_eval_expr(expr->children.items[i], frame, &arg) != 0) return -1;
-            TyString text = value_to_string(&arg);
-            ty_value_free(&arg);
-            if (!text.data) return -1;
-            if (i > 0) fputc(' ', stdout);
-            fwrite(text.data, 1, text.len, stdout);
-            ty_string_free(&text);
+            if (expr->children.items[i] && expr->children.items[i]->kind == TY_EXPR_KWARG) {
+                pending_raise_set(frame ? frame->context : NULL, ty_string_value(ty_string_from_cstr("TypeError: input() takes no keyword arguments")));
+                return -1;
+            }
         }
-        fputc('\n', stdout);
+        if (expr->children.len > 1) {
+            char diagnostic[128];
+            snprintf(diagnostic, sizeof(diagnostic), "TypeError: input expected at most 1 argument, got %zu", expr->children.len);
+            pending_raise_set(frame ? frame->context : NULL, ty_string_value(ty_string_from_cstr(diagnostic)));
+            return -1;
+        }
+        if (expr->children.len == 1) {
+            TyValue prompt = ty_none();
+            if (ty_eval_expr(expr->children.items[0], frame, &prompt) != 0) return -1;
+            TyString prompt_text = value_to_string(&prompt);
+            ty_value_free(&prompt);
+            if (!prompt_text.data) return -1;
+            fwrite(prompt_text.data, 1, prompt_text.len, stdout);
+            ty_string_free(&prompt_text);
+        }
+        fflush(stdout);
+        char *line = NULL;
+        size_t capacity = 0;
+        ssize_t length = getline(&line, &capacity, stdin);
+        if (length < 0) {
+            free(line);
+            pending_raise_set(frame ? frame->context : NULL, ty_string_value(ty_string_from_cstr("EOFError: EOF when reading a line")));
+            return -1;
+        }
+        if (length > 0 && line[length - 1] == '\n') length--;
+        *out = ty_string_value(ty_string_copy(line, (size_t)length));
+        free(line);
+        return out->kind == TY_VALUE_STRING && out->as.s->data ? 0 : -1;
+    }
+    if (expr_var_name_is(expr->left, "print")) {
+        TyString separator = ty_string_from_cstr(" ");
+        TyString ending = ty_string_from_cstr("\n");
+        TyValue output = ty_none();
+        bool seen_sep = false;
+        bool seen_end = false;
+        bool seen_file = false;
+        bool seen_flush = false;
+        bool flush_output = false;
+        const TyExpr *file_expr = NULL;
+        TyString *parts = NULL;
+        size_t part_count = 0;
+        size_t part_capacity = 0;
+        int rc = 0;
+        for (size_t i = 0; i < expr->children.len && rc == 0; i++) {
+            const TyExpr *child = expr->children.items[i];
+            TyValue value = ty_none();
+            if (expr_kind_is_kwarg(child)) {
+                if (expr_kwarg_name_is(child, "sep")) {
+                    if (seen_sep) {
+                        pending_raise_set(frame ? frame->context : NULL, ty_string_value(ty_string_from_cstr("TypeError: print() got multiple values for keyword argument 'sep'")));
+                        rc = -1;
+                    }
+                    seen_sep = true;
+                    if (rc == 0 && ty_eval_expr(child->left, frame, &value) != 0) rc = -1;
+                    if (rc == 0 && value.kind != TY_VALUE_NONE && value.kind != TY_VALUE_STRING) {
+                        char diagnostic[128];
+                        snprintf(diagnostic, sizeof(diagnostic), "TypeError: sep must be None or a string, not %s", ty_value_type_name(&value));
+                        pending_raise_set(frame ? frame->context : NULL, ty_string_value(ty_string_from_cstr(diagnostic)));
+                        rc = -1;
+                    } else if (rc == 0 && value.kind == TY_VALUE_STRING) {
+                        ty_string_free(&separator);
+                        separator = ty_string_copy(value.as.s->data, value.as.s->len);
+                    }
+                } else if (expr_kwarg_name_is(child, "end")) {
+                    if (seen_end) {
+                        pending_raise_set(frame ? frame->context : NULL, ty_string_value(ty_string_from_cstr("TypeError: print() got multiple values for keyword argument 'end'")));
+                        rc = -1;
+                    }
+                    seen_end = true;
+                    if (rc == 0 && ty_eval_expr(child->left, frame, &value) != 0) rc = -1;
+                    if (rc == 0 && value.kind != TY_VALUE_NONE && value.kind != TY_VALUE_STRING) {
+                        char diagnostic[128];
+                        snprintf(diagnostic, sizeof(diagnostic), "TypeError: end must be None or a string, not %s", ty_value_type_name(&value));
+                        pending_raise_set(frame ? frame->context : NULL, ty_string_value(ty_string_from_cstr(diagnostic)));
+                        rc = -1;
+                    } else if (rc == 0 && value.kind == TY_VALUE_STRING) {
+                        ty_string_free(&ending);
+                        ending = ty_string_copy(value.as.s->data, value.as.s->len);
+                    }
+                } else if (expr_kwarg_name_is(child, "file")) {
+                    if (seen_file) {
+                        pending_raise_set(frame ? frame->context : NULL, ty_string_value(ty_string_from_cstr("TypeError: print() got multiple values for keyword argument 'file'")));
+                        rc = -1;
+                    }
+                    seen_file = true;
+                    if (rc == 0 && ty_eval_expr(child->left, frame, &value) != 0) rc = -1;
+                    if (rc == 0 && value.kind != TY_VALUE_NONE && value.kind != TY_VALUE_FILE) {
+                        char diagnostic[160];
+                        snprintf(diagnostic, sizeof(diagnostic), "AttributeError: '%s' object has no attribute 'write'", ty_value_type_name(&value));
+                        pending_raise_set(frame ? frame->context : NULL, ty_string_value(ty_string_from_cstr(diagnostic)));
+                        rc = -1;
+                    } else if (rc == 0) {
+                        ty_value_free(&output);
+                        output = ty_value_clone(&value);
+                        file_expr = child->left;
+                    }
+                } else if (expr_kwarg_name_is(child, "flush")) {
+                    if (seen_flush) {
+                        pending_raise_set(frame ? frame->context : NULL, ty_string_value(ty_string_from_cstr("TypeError: print() got multiple values for keyword argument 'flush'")));
+                        rc = -1;
+                    }
+                    seen_flush = true;
+                    if (rc == 0 && ty_eval_expr(child->left, frame, &value) != 0) rc = -1;
+                    if (rc == 0) flush_output = ty_value_truthy(&value);
+                } else {
+                    char diagnostic[160];
+                    snprintf(diagnostic, sizeof(diagnostic), "TypeError: print() got an unexpected keyword argument '%.*s'", (int)child->text.len, child->text.data ? child->text.data : "");
+                    pending_raise_set(frame ? frame->context : NULL, ty_string_value(ty_string_from_cstr(diagnostic)));
+                    rc = -1;
+                }
+            } else {
+                if (ty_eval_expr(child, frame, &value) != 0) rc = -1;
+                if (rc == 0) {
+                    TyString text = value_to_string(&value);
+                    if (!text.data) {
+                        ty_string_free(&text);
+                        rc = -1;
+                    } else {
+                        if (part_count == part_capacity) {
+                            size_t next = part_capacity == 0 ? 4 : part_capacity * 2;
+                            TyString *grown = next < part_capacity ? NULL : (TyString *)realloc(parts, next * sizeof(TyString));
+                            if (!grown) {
+                                ty_string_free(&text);
+                                rc = -1;
+                            } else {
+                                parts = grown;
+                                part_capacity = next;
+                            }
+                        }
+                        if (rc == 0) parts[part_count++] = text;
+                    }
+                }
+            }
+            ty_value_free(&value);
+        }
+        if (rc == 0) {
+            size_t total = ending.len;
+            if (part_count > 1) total += (part_count - 1) * separator.len;
+            for (size_t i = 0; i < part_count; i++) total += parts[i].len;
+            char *buffer = (char *)malloc(total + 1u);
+            if (!buffer) rc = -1;
+            else {
+                size_t offset = 0;
+                for (size_t i = 0; i < part_count; i++) {
+                    if (i > 0) {
+                        memcpy(buffer + offset, separator.data, separator.len);
+                        offset += separator.len;
+                    }
+                    memcpy(buffer + offset, parts[i].data, parts[i].len);
+                    offset += parts[i].len;
+                }
+                memcpy(buffer + offset, ending.data, ending.len);
+                offset += ending.len;
+                buffer[offset] = '\0';
+                if (output.kind == TY_VALUE_NONE) {
+                    if (offset > 0) fwrite(buffer, 1, offset, stdout);
+                    if (flush_output) fflush(stdout);
+                } else if (output.kind == TY_VALUE_FILE) {
+                    TyString text = ty_string_copy(buffer, offset);
+                    if (!text.data || write_file_value_text(&output.as.file, text, flush_output) != 0) rc = -1;
+                    if (rc == 0 && file_expr && file_expr->kind == TY_EXPR_VAR) {
+                        char file_name[256];
+                        if (expr_var_name_copy(file_expr, file_name, sizeof(file_name))) {
+                            if (ty_frame_set_local(frame, file_name, ty_value_clone(&output)) != 0) rc = -1;
+                        }
+                    }
+                    ty_string_free(&text);
+                }
+                free(buffer);
+            }
+        }
+        for (size_t i = 0; i < part_count; i++) ty_string_free(&parts[i]);
+        free(parts);
+        ty_string_free(&separator);
+        ty_string_free(&ending);
+        ty_value_free(&output);
+        if (rc != 0) return -1;
         *out = ty_none();
         return 0;
+    }
+    if ((expr_var_name_is(expr->left, "__tyrion_delete_index") && expr->children.len == 2) ||
+        (expr_var_name_is(expr->left, "__tyrion_delete_dict_key") && expr->children.len == 2) ||
+        (expr_var_name_is(expr->left, "__tyrion_delete_slice") && expr->children.len == 3)) {
+        TyValue values = ty_none();
+        TyValue first = ty_none();
+        TyValue stop_value = ty_none();
+        if (ty_eval_expr(expr->children.items[0], frame, &values) != 0 ||
+            ty_eval_expr(expr->children.items[1], frame, &first) != 0 ||
+            (expr_var_name_is(expr->left, "__tyrion_delete_slice") && ty_eval_expr(expr->children.items[2], frame, &stop_value) != 0)) {
+            ty_value_free(&values); ty_value_free(&first); ty_value_free(&stop_value);
+            return -1;
+        }
+        if (expr_var_name_is(expr->left, "__tyrion_delete_dict_key") ||
+            (expr_var_name_is(expr->left, "__tyrion_delete_index") && values.kind == TY_VALUE_DICT)) {
+            if (values.kind != TY_VALUE_DICT || first.kind != TY_VALUE_STRING) { ty_value_free(&values); ty_value_free(&first); ty_value_free(&stop_value); return -1; }
+            bool found = false;
+            TyValue replacement = ty_dict();
+            for (size_t i = 0; i < values.as.dict->len; i++) {
+                TyDictEntry *entry = &values.as.dict->items[i];
+                if (entry->key.len == first.as.s->len && memcmp(entry->key.data, first.as.s->data, first.as.s->len) == 0) { found = true; continue; }
+                if (ty_dict_set(&replacement, entry->key.data, ty_value_clone(entry->value)) != 0) { ty_value_free(&replacement); ty_value_free(&values); ty_value_free(&first); return -1; }
+            }
+            ty_value_free(&values); ty_value_free(&first); ty_value_free(&stop_value);
+            if (!found) { ty_value_free(&replacement); return -1; }
+            *out = replacement; return 0;
+        }
+        if (values.kind != TY_VALUE_LIST ||
+            (expr_var_name_is(expr->left, "__tyrion_delete_index") && first.kind != TY_VALUE_INT) ||
+            (expr_var_name_is(expr->left, "__tyrion_delete_slice") && first.kind != TY_VALUE_INT && first.kind != TY_VALUE_NONE) ||
+            (expr_var_name_is(expr->left, "__tyrion_delete_slice") && stop_value.kind != TY_VALUE_INT && stop_value.kind != TY_VALUE_NONE)) {
+            ty_value_free(&values); ty_value_free(&first); ty_value_free(&stop_value);
+            return -1;
+        }
+        int64_t start = first.kind == TY_VALUE_NONE ? 0 : first.as.i;
+        int64_t stop = (int64_t)values.as.list->len;
+        if (expr_var_name_is(expr->left, "__tyrion_delete_index")) {
+            if (start < 0) start += (int64_t)values.as.list->len;
+            if (start < 0 || (size_t)start >= values.as.list->len) {
+                ty_value_free(&values); ty_value_free(&first); ty_value_free(&stop_value);
+                return -1;
+            }
+            stop = start + 1;
+        } else {
+            if (stop_value.kind == TY_VALUE_INT) stop = stop_value.as.i;
+            if (start < 0) start += (int64_t)values.as.list->len;
+            if (stop < 0) stop += (int64_t)values.as.list->len;
+            if (start < 0) start = 0;
+            if (stop < 0) stop = 0;
+            if (start > (int64_t)values.as.list->len) start = (int64_t)values.as.list->len;
+            if (stop > (int64_t)values.as.list->len) stop = (int64_t)values.as.list->len;
+        }
+        TyValue result = ty_list();
+        for (size_t i = 0; i < values.as.list->len; i++) {
+            if ((int64_t)i < start || (int64_t)i >= stop) {
+                if (ty_list_append(&result, ty_value_clone(&values.as.list->items[i])) != 0) {
+                    ty_value_free(&result); ty_value_free(&values); ty_value_free(&first); ty_value_free(&stop_value);
+                    return -1;
+                }
+            }
+        }
+        ty_value_free(&values); ty_value_free(&first); ty_value_free(&stop_value);
+        *out = result;
+        return 0;
+    }
+    if (expr_var_name_is(expr->left, "range")) {
+        size_t positional = call_positional_count(expr);
+        if (positional < 1 || positional > 3 || positional != expr->children.len) {
+            pending_raise_set(frame ? frame->context : NULL, ty_string_value(ty_string_from_cstr("TypeError: range expects 1 to 3 arguments")));
+            return -1;
+        }
+        TyValue values[3] = {ty_none(), ty_none(), ty_none()};
+        for (size_t i = 0; i < positional; i++) {
+            if (ty_eval_expr(expr->children.items[i], frame, &values[i]) != 0 || values[i].kind != TY_VALUE_INT) {
+                for (size_t j = 0; j < positional; j++) ty_value_free(&values[j]);
+                pending_raise_set(frame ? frame->context : NULL, ty_string_value(ty_string_from_cstr("TypeError: 'range' integer arguments expected")));
+                return -1;
+            }
+        }
+        int64_t start = positional == 1 ? 0 : values[0].as.i;
+        int64_t stop = positional == 1 ? values[0].as.i : values[1].as.i;
+        int64_t step = positional == 3 ? values[2].as.i : 1;
+        for (size_t i = 0; i < positional; i++) ty_value_free(&values[i]);
+        if (step == 0) {
+            pending_raise_set(frame ? frame->context : NULL, ty_string_value(ty_string_from_cstr("ValueError: range() arg 3 must not be zero")));
+            return -1;
+        }
+        *out = range_value_new(start, stop, step);
+        return out->kind == TY_VALUE_RANGE ? 0 : -1;
     }
     if (expr_var_name_is(expr->left, "len") && expr->children.len == 1) {
         TyValue arg;
         if (ty_eval_expr(expr->children.items[0], frame, &arg) != 0) return -1;
-        if (arg.kind == TY_VALUE_STRING) *out = ty_int((int64_t)arg.as.s.len);
-        else if (arg.kind == TY_VALUE_LIST) *out = ty_int((int64_t)arg.as.list.len);
-        else *out = ty_int(0);
+        if (arg.kind == TY_VALUE_STRING) *out = ty_int((int64_t)arg.as.s->len);
+        else if (arg.kind == TY_VALUE_LIST) *out = ty_int((int64_t)arg.as.list->len);
+        else if (range_value_is(&arg)) {
+            int64_t length = 0;
+            if (!range_value_length(&arg, &length)) {
+                ty_value_free(&arg);
+                pending_raise_set(frame ? frame->context : NULL, ty_string_value(ty_string_from_cstr("TypeError: object has no len()")));
+                return -1;
+            }
+            *out = ty_int(length);
+        } else *out = ty_int(0);
         ty_value_free(&arg);
         return 0;
     }
     if (expr_var_name_is(expr->left, "str") && expr->children.len == 1) {
         TyValue arg;
         if (ty_eval_expr(expr->children.items[0], frame, &arg) != 0) {
-            pending_eval_failure("builtin-str-argument", "str", 0);
+            pending_eval_failure(frame ? frame->context : NULL, "builtin-str-argument", "str", 0);
             return -1;
         }
         *out = ty_string_value(value_to_string(&arg));
         ty_value_free(&arg);
-        if (!out->as.s.data) {
-            pending_eval_failure("builtin-str-conversion", "str", 0);
+        if (!out->as.s->data) {
+            pending_eval_failure(frame ? frame->context : NULL, "builtin-str-conversion", "str", 0);
             return -1;
         }
         return 0;
@@ -2991,7 +3916,7 @@ static int eval_call(const TyExpr *expr, TyFrame *frame, TyValue *out) {
         if (arg.kind == TY_VALUE_INT) *out = ty_int(arg.as.i);
         else if (arg.kind == TY_VALUE_FLOAT) *out = ty_int((int64_t)arg.as.f);
         else if (arg.kind == TY_VALUE_BOOL) *out = ty_int(arg.as.b ? 1 : 0);
-        else if (arg.kind == TY_VALUE_STRING) *out = ty_int(strtoll(arg.as.s.data ? arg.as.s.data : "0", NULL, 10));
+        else if (arg.kind == TY_VALUE_STRING) *out = ty_int(strtoll(arg.as.s->data ? arg.as.s->data : "0", NULL, 10));
         else *out = ty_int(0);
         ty_value_free(&arg);
         return 0;
@@ -3002,7 +3927,7 @@ static int eval_call(const TyExpr *expr, TyFrame *frame, TyValue *out) {
         if (arg.kind == TY_VALUE_FLOAT) *out = ty_float(arg.as.f);
         else if (arg.kind == TY_VALUE_INT) *out = ty_float((double)arg.as.i);
         else if (arg.kind == TY_VALUE_BOOL) *out = ty_float(arg.as.b ? 1.0 : 0.0);
-        else if (arg.kind == TY_VALUE_STRING) *out = ty_float(strtod(arg.as.s.data ? arg.as.s.data : "0", NULL));
+        else if (arg.kind == TY_VALUE_STRING) *out = ty_float(strtod(arg.as.s->data ? arg.as.s->data : "0", NULL));
         else *out = ty_float(0.0);
         ty_value_free(&arg);
         return 0;
@@ -3034,21 +3959,21 @@ static int eval_call(const TyExpr *expr, TyFrame *frame, TyValue *out) {
                 total = initial.as.i;
                 ty_value_free(&initial);
             }
-            for (size_t i = 0; i < items.as.list.len; i++) {
-                if (items.as.list.items[i].kind != TY_VALUE_INT) {
+            for (size_t i = 0; i < items.as.list->len; i++) {
+                if (items.as.list->items[i].kind != TY_VALUE_INT) {
                     ty_value_free(&items);
                     return -1;
                 }
-                total += items.as.list.items[i].as.i;
+                total += items.as.list->items[i].as.i;
             }
             *out = ty_int(total);
         } else if (expr_var_name_is(expr->left, "any")) {
             bool result = false;
-            for (size_t i = 0; i < items.as.list.len; i++) result = result || ty_value_truthy(&items.as.list.items[i]);
+            for (size_t i = 0; i < items.as.list->len; i++) result = result || ty_value_truthy(&items.as.list->items[i]);
             *out = ty_bool(result);
         } else {
             bool result = true;
-            for (size_t i = 0; i < items.as.list.len; i++) result = result && ty_value_truthy(&items.as.list.items[i]);
+            for (size_t i = 0; i < items.as.list->len; i++) result = result && ty_value_truthy(&items.as.list->items[i]);
             *out = ty_bool(result);
         }
         ty_value_free(&items);
@@ -3059,17 +3984,17 @@ static int eval_call(const TyExpr *expr, TyFrame *frame, TyValue *out) {
         if (ty_eval_expr(expr->children.items[0], frame, &first) != 0) return -1;
         int64_t best = 0;
         if (first.kind == TY_VALUE_LIST) {
-            if (first.as.list.len == 0 || first.as.list.items[0].kind != TY_VALUE_INT) {
+            if (first.as.list->len == 0 || first.as.list->items[0].kind != TY_VALUE_INT) {
                 ty_value_free(&first);
                 return -1;
             }
-            best = first.as.list.items[0].as.i;
-            for (size_t i = 1; i < first.as.list.len; i++) {
-                if (first.as.list.items[i].kind != TY_VALUE_INT) {
+            best = first.as.list->items[0].as.i;
+            for (size_t i = 1; i < first.as.list->len; i++) {
+                if (first.as.list->items[i].kind != TY_VALUE_INT) {
                     ty_value_free(&first);
                     return -1;
                 }
-                int64_t v = first.as.list.items[i].as.i;
+                int64_t v = first.as.list->items[i].as.i;
                 if (expr_var_name_is(expr->left, "min") ? v < best : v > best) best = v;
             }
         } else if (first.kind == TY_VALUE_INT) {
@@ -3092,35 +4017,66 @@ static int eval_call(const TyExpr *expr, TyFrame *frame, TyValue *out) {
         *out = ty_int(best);
         return 0;
     }
-    if (expr_var_name_is(expr->left, "zip") && expr->children.len == 2) {
-        TyValue a = ty_none();
-        TyValue b = ty_none();
-        if (ty_eval_expr(expr->children.items[0], frame, &a) != 0 || ty_eval_expr(expr->children.items[1], frame, &b) != 0) {
-            ty_value_free(&a);
-            ty_value_free(&b);
-            return -1;
+    if (expr_var_name_is(expr->left, "zip") && call_positional_count(expr) >= 1) {
+        bool strict = false;
+        const TyExpr *strict_expr = call_kwarg_child(expr, "strict");
+        if (strict_expr) {
+            TyValue strict_value = ty_none();
+            if (ty_eval_expr(strict_expr, frame, &strict_value) != 0) {
+                ty_value_free(&strict_value);
+                return -1;
+            }
+            strict = ty_value_truthy(&strict_value);
+            ty_value_free(&strict_value);
         }
-        if (a.kind != TY_VALUE_LIST || b.kind != TY_VALUE_LIST) {
-            ty_value_free(&a);
-            ty_value_free(&b);
-            return -1;
-        }
-        TyValue result = ty_list();
-        size_t n = a.as.list.len < b.as.list.len ? a.as.list.len : b.as.list.len;
-        for (size_t i = 0; i < n; i++) {
-            TyValue pair = ty_list();
-            if (ty_list_append(&pair, ty_value_clone(&a.as.list.items[i])) != 0 ||
-                ty_list_append(&pair, ty_value_clone(&b.as.list.items[i])) != 0 ||
-                ty_list_append(&result, pair) != 0) {
-                ty_value_free(&pair);
-                ty_value_free(&result);
-                ty_value_free(&a);
-                ty_value_free(&b);
+        size_t positional_count = call_positional_count(expr);
+        TyValue *inputs = calloc(positional_count, sizeof(*inputs));
+        if (!inputs) return -1;
+        for (size_t input_idx = 0; input_idx < positional_count; input_idx++) {
+            inputs[input_idx] = ty_none();
+            const TyExpr *input_expr = call_positional_child(expr, input_idx);
+            if (!input_expr || ty_eval_expr(input_expr, frame, &inputs[input_idx]) != 0 || inputs[input_idx].kind != TY_VALUE_LIST) {
+                for (size_t free_idx = 0; free_idx <= input_idx; free_idx++) ty_value_free(&inputs[free_idx]);
+                free(inputs);
                 return -1;
             }
         }
-        ty_value_free(&a);
-        ty_value_free(&b);
+        if (strict) {
+            size_t expected = inputs[0].as.list->len;
+            for (size_t input_idx = 1; input_idx < positional_count; input_idx++) {
+                if (inputs[input_idx].as.list->len != expected) {
+                    for (size_t free_idx = 0; free_idx < positional_count; free_idx++) ty_value_free(&inputs[free_idx]);
+                    free(inputs);
+                    pending_eval_failure(frame ? frame->context : NULL, "zip-strict-length-mismatch", "zip", 0);
+                    return -1;
+                }
+            }
+        }
+        TyValue result = ty_list();
+        size_t n = inputs[0].as.list->len;
+        for (size_t input_idx = 1; input_idx < positional_count; input_idx++)
+            if (inputs[input_idx].as.list->len < n) n = inputs[input_idx].as.list->len;
+        for (size_t i = 0; i < n; i++) {
+            TyValue pair = ty_list();
+            for (size_t input_idx = 0; input_idx < positional_count; input_idx++) {
+                if (ty_list_append(&pair, ty_value_clone(&inputs[input_idx].as.list->items[i])) != 0) {
+                    ty_value_free(&pair);
+                    ty_value_free(&result);
+                    for (size_t free_idx = 0; free_idx < positional_count; free_idx++) ty_value_free(&inputs[free_idx]);
+                    free(inputs);
+                    return -1;
+                }
+            }
+            if (ty_list_append(&result, pair) != 0) {
+                ty_value_free(&pair);
+                ty_value_free(&result);
+                for (size_t free_idx = 0; free_idx < positional_count; free_idx++) ty_value_free(&inputs[free_idx]);
+                free(inputs);
+                return -1;
+            }
+        }
+        for (size_t free_idx = 0; free_idx < positional_count; free_idx++) ty_value_free(&inputs[free_idx]);
+        free(inputs);
         *out = result;
         return 0;
     }
@@ -3135,18 +4091,18 @@ static int eval_call(const TyExpr *expr, TyFrame *frame, TyValue *out) {
             return -1;
         }
         TyValue result = ty_value_clone(&items);
-        for (size_t i = 0; i < result.as.list.len; i++) {
-            for (size_t j = i + 1; j < result.as.list.len; j++) {
+        for (size_t i = 0; i < result.as.list->len; i++) {
+            for (size_t j = i + 1; j < result.as.list->len; j++) {
                 TyValue key_i = ty_none();
                 TyValue key_j = ty_none();
                 int cmp = 0;
                 int rc = 0;
                 if (key_expr && key_expr->kind == TY_EXPR_LAMBDA) {
-                    rc = eval_lambda_key(key_expr, frame, &result.as.list.items[i], &key_i);
-                    if (rc == 0) rc = eval_lambda_key(key_expr, frame, &result.as.list.items[j], &key_j);
+                    rc = eval_lambda_key(key_expr, frame, &result.as.list->items[i], &key_i);
+                    if (rc == 0) rc = eval_lambda_key(key_expr, frame, &result.as.list->items[j], &key_j);
                 } else {
-                    key_i = ty_value_clone(&result.as.list.items[i]);
-                    key_j = ty_value_clone(&result.as.list.items[j]);
+                    key_i = ty_value_clone(&result.as.list->items[i]);
+                    key_j = ty_value_clone(&result.as.list->items[j]);
                 }
                 if (rc != 0 || compare_values(&key_i, &key_j, &cmp) != 0) {
                     ty_value_free(&key_i);
@@ -3158,42 +4114,14 @@ static int eval_call(const TyExpr *expr, TyFrame *frame, TyValue *out) {
                 ty_value_free(&key_i);
                 ty_value_free(&key_j);
                 if (cmp > 0) {
-                    TyValue tmp = result.as.list.items[i];
-                    result.as.list.items[i] = result.as.list.items[j];
-                    result.as.list.items[j] = tmp;
+                    TyValue tmp = result.as.list->items[i];
+                    result.as.list->items[i] = result.as.list->items[j];
+                    result.as.list->items[j] = tmp;
                 }
             }
         }
         ty_value_free(&items);
         *out = result;
-        return 0;
-    }
-    if (expr_var_name_is(expr->left, "range") && (expr->children.len == 1 || expr->children.len == 2 || expr->children.len == 3)) {
-        TyValue args[3];
-        for (size_t i = 0; i < 3; i++) args[i] = ty_none();
-        for (size_t i = 0; i < expr->children.len; i++) {
-            if (ty_eval_expr(expr->children.items[i], frame, &args[i]) != 0 || args[i].kind != TY_VALUE_INT) {
-                for (size_t j = 0; j <= i && j < 3; j++) ty_value_free(&args[j]);
-                return -1;
-            }
-        }
-        int64_t start = expr->children.len == 1 ? 0 : args[0].as.i;
-        int64_t stop = expr->children.len == 1 ? args[0].as.i : args[1].as.i;
-        int64_t step = expr->children.len == 3 ? args[2].as.i : 1;
-        TyValue list = ty_list();
-        if (step != 0) {
-            if (step > 0) {
-                for (int64_t v = start; v < stop; v += step) {
-                    if (ty_list_append(&list, ty_int(v)) != 0) break;
-                }
-            } else {
-                for (int64_t v = start; v > stop; v += step) {
-                    if (ty_list_append(&list, ty_int(v)) != 0) break;
-                }
-            }
-        }
-        for (size_t i = 0; i < 3; i++) ty_value_free(&args[i]);
-        *out = list;
         return 0;
     }
     if (expr_var_name_is(expr->left, "enumerate") && (call_positional_count(expr) == 1 || call_positional_count(expr) == 2)) {
@@ -3215,10 +4143,10 @@ static int eval_call(const TyExpr *expr, TyFrame *frame, TyValue *out) {
         }
         TyValue result = ty_list();
         if (iterable.kind == TY_VALUE_LIST) {
-            for (size_t i = 0; i < iterable.as.list.len; i++) {
+            for (size_t i = 0; i < iterable.as.list->len; i++) {
                 TyValue pair = ty_list();
                 if (ty_list_append(&pair, ty_int(start + (int64_t)i)) != 0 ||
-                    ty_list_append(&pair, ty_value_clone(&iterable.as.list.items[i])) != 0 ||
+                    ty_list_append(&pair, ty_value_clone(&iterable.as.list->items[i])) != 0 ||
                     ty_list_append(&result, pair) != 0) {
                     ty_value_free(&pair);
                     ty_value_free(&result);
@@ -3227,10 +4155,10 @@ static int eval_call(const TyExpr *expr, TyFrame *frame, TyValue *out) {
                 }
             }
         } else if (iterable.kind == TY_VALUE_STRING) {
-            for (size_t i = 0; i < iterable.as.s.len; i++) {
+            for (size_t i = 0; i < iterable.as.s->len; i++) {
                 TyValue pair = ty_list();
                 if (ty_list_append(&pair, ty_int(start + (int64_t)i)) != 0 ||
-                    ty_list_append(&pair, ty_string_value(ty_string_copy(iterable.as.s.data + i, 1))) != 0 ||
+                    ty_list_append(&pair, ty_string_value(ty_string_copy(iterable.as.s->data + i, 1))) != 0 ||
                     ty_list_append(&result, pair) != 0) {
                     ty_value_free(&pair);
                     ty_value_free(&result);
@@ -3303,7 +4231,7 @@ static int eval_call(const TyExpr *expr, TyFrame *frame, TyValue *out) {
             ty_value_free(&list);
             return -1;
         }
-        if (list.kind != TY_VALUE_LIST || ty_value_detach(&list) != 0 || ty_list_append(&list, item) != 0) {
+        if (list.kind != TY_VALUE_LIST || ty_list_append(&list, item) != 0) {
             ty_value_free(&item);
             ty_value_free(&list);
             return -1;
@@ -3312,13 +4240,13 @@ static int eval_call(const TyExpr *expr, TyFrame *frame, TyValue *out) {
         return 0;
     }
     char call_name[256];
-    if (expr_var_name_copy(expr->left, call_name, sizeof(call_name)) && g_exec_tokens && g_exec_program && g_exec_statements &&
-        ty_program_find_class(g_exec_program, call_name)) {
+    if (expr_var_name_copy(expr->left, call_name, sizeof(call_name)) && context && context->tokens && context->program && context->statements &&
+        ty_program_find_class(context->program, call_name)) {
         TyValue object = ty_object_value(ty_string_from_cstr(call_name));
         if (object.kind != TY_VALUE_OBJECT) return -1;
         char init_name[512];
         snprintf(init_name, sizeof(init_name), "%s.__init__", call_name);
-        if (ty_program_find_function(g_exec_program, init_name)) {
+        if (ty_program_find_function(context->program, init_name)) {
             size_t argc = expr->children.len + 1u;
             TyValue *args = (TyValue *)calloc(argc, sizeof(TyValue));
             bool *supplied = (bool *)calloc(argc, sizeof(bool));
@@ -3345,7 +4273,7 @@ static int eval_call(const TyExpr *expr, TyFrame *frame, TyValue *out) {
                 supplied[i + 1] = true;
             }
             TyValue ignored = ty_none();
-            int rc = execute_function_with_bound_args(g_exec_tokens, g_exec_program, g_exec_statements, init_name, args, supplied, argc, &ignored);
+            int rc = execute_function_with_bound_args(context, init_name, args, supplied, argc, &ignored);
             ty_value_free(&ignored);
             free_call_arguments(args, owned, argc);
             free(args);
@@ -3364,29 +4292,78 @@ static int eval_call(const TyExpr *expr, TyFrame *frame, TyValue *out) {
         if (callee && callee->kind == TY_VALUE_LAMBDA && expr->children.len == 1) {
             TyValue arg = ty_none();
             if (ty_eval_expr(expr->children.items[0], frame, &arg) != 0) return -1;
-            TyFrame lambda_frame;
-            ty_frame_init(&lambda_frame, frame ? frame->globals : NULL);
-            char param[256];
-            if (callee->as.lambda.param.len + 1 > sizeof(param)) {
-                ty_value_free(&arg);
-                ty_frame_free(&lambda_frame);
-                return -1;
-            }
-            memcpy(param, callee->as.lambda.param.data, callee->as.lambda.param.len);
-            param[callee->as.lambda.param.len] = '\0';
-            if (ty_frame_set_local(&lambda_frame, param, arg) != 0) {
-                ty_frame_free(&lambda_frame);
-                return -1;
-            }
-            int rc = ty_eval_expr(callee->as.lambda.body, &lambda_frame, out);
-            ty_frame_free(&lambda_frame);
+            int rc = invoke_lambda_value(callee, frame, &arg, 1, out);
+            ty_value_free(&arg);
             return rc;
         }
     }
-    if (expr_var_name_copy(expr->left, call_name, sizeof(call_name)) && g_exec_tokens && g_exec_program && g_exec_statements &&
-        ty_program_find_function(g_exec_program, call_name)) {
-        const TyFunction *fn = ty_program_find_function(g_exec_program, call_name);
-        size_t argc = fn->param_count > expr->children.len ? fn->param_count : expr->children.len;
+    if (expr_var_name_copy(expr->left, call_name, sizeof(call_name)) && context && context->tokens && context->program && context->statements &&
+        ty_program_find_function(context->program, call_name)) {
+        const TyFunction *fn = ty_program_find_function(context->program, call_name);
+        TyValue *expanded = NULL;
+        bool *expanded_owned = NULL;
+        size_t expanded_len = 0;
+        size_t expanded_cap = 0;
+        for (size_t i = 0; i < expr->children.len; i++) {
+            const TyExpr *child = expr->children.items[i];
+            if (expr_kind_is_kwarg(child)) continue;
+            TyValue value = ty_none();
+            bool owned_value = false;
+            const TyExpr *value_expr = child;
+            if (child->kind == TY_EXPR_STARRED) value_expr = child->left;
+            if (eval_call_argument(value_expr, frame, &value, &owned_value) != 0) {
+                free_call_arguments(expanded, expanded_owned, expanded_len);
+                free(expanded);
+                free(expanded_owned);
+                pending_eval_failure(frame ? frame->context : NULL, "call-argument-evaluation", call_name, i);
+                return -1;
+            }
+            if (child->kind == TY_EXPR_STARRED) {
+                if (value.kind != TY_VALUE_LIST) {
+                    if (owned_value) ty_value_free(&value);
+                    free_call_arguments(expanded, expanded_owned, expanded_len);
+                    free(expanded);
+                    free(expanded_owned);
+                    pending_eval_failure(frame ? frame->context : NULL, "starred-argument-not-iterable", call_name, i);
+                    return -1;
+                }
+                for (size_t j = 0; j < value.as.list->len; j++) {
+                    if (expanded_len == expanded_cap) {
+                        size_t next = expanded_cap == 0 ? 8 : expanded_cap * 2;
+                        if (grow_call_arguments(&expanded, &expanded_owned, expanded_cap, next) != 0) {
+                            ty_value_free(&value);
+                            free_call_arguments(expanded, expanded_owned, expanded_len);
+                            free(expanded);
+                            free(expanded_owned);
+                            pending_eval_failure(frame ? frame->context : NULL, "starred-argument-allocation", call_name, i);
+                            return -1;
+                        }
+                        expanded_cap = next;
+                    }
+                    expanded[expanded_len] = ty_value_clone(&value.as.list->items[j]);
+                    expanded_owned[expanded_len] = true;
+                    expanded_len++;
+                }
+                if (owned_value) ty_value_free(&value);
+            } else {
+                if (expanded_len == expanded_cap) {
+                    size_t next = expanded_cap == 0 ? 8 : expanded_cap * 2;
+                    if (grow_call_arguments(&expanded, &expanded_owned, expanded_cap, next) != 0) {
+                        if (owned_value) ty_value_free(&value);
+                        free_call_arguments(expanded, expanded_owned, expanded_len);
+                        free(expanded);
+                        free(expanded_owned);
+                        pending_eval_failure(frame ? frame->context : NULL, "call-argument-allocation", call_name, i);
+                        return -1;
+                    }
+                    expanded_cap = next;
+                }
+                expanded[expanded_len] = value;
+                expanded_owned[expanded_len] = owned_value;
+                expanded_len++;
+            }
+        }
+        size_t argc = fn->param_count > expanded_len ? fn->param_count : expanded_len;
         TyValue *args = argc > 0 ? (TyValue *)calloc(argc, sizeof(TyValue)) : NULL;
         bool *supplied = argc > 0 ? (bool *)calloc(argc, sizeof(bool)) : NULL;
         bool *owned = argc > 0 ? (bool *)calloc(argc, sizeof(bool)) : NULL;
@@ -3394,13 +4371,22 @@ static int eval_call(const TyExpr *expr, TyFrame *frame, TyValue *out) {
             free(args);
             free(supplied);
             free(owned);
-            pending_eval_failure("call-argument-allocation", call_name, argc);
+            pending_eval_failure(frame ? frame->context : NULL, "call-argument-allocation", call_name, argc);
             return -1;
         }
         for (size_t i = 0; i < argc; i++) args[i] = ty_none();
-        size_t positional = 0;
+        for (size_t i = 0; i < expanded_len; i++) {
+            args[i] = expanded[i];
+            owned[i] = expanded_owned[i];
+            supplied[i] = true;
+            expanded[i] = ty_none();
+        }
+        free(expanded);
+        free(expanded_owned);
+        size_t positional = expanded_len;
         for (size_t i = 0; i < expr->children.len; i++) {
             const TyExpr *child = expr->children.items[i];
+            if (!expr_kind_is_kwarg(child)) continue;
             size_t target = positional;
             const TyExpr *value_expr = child;
             if (expr_kind_is_kwarg(child)) {
@@ -3413,15 +4399,13 @@ static int eval_call(const TyExpr *expr, TyFrame *frame, TyValue *out) {
                     }
                 }
                 value_expr = child->left;
-            } else {
-                positional++;
             }
             if (target >= argc) {
                 free_call_arguments(args, owned, argc);
                 free(args);
                 free(supplied);
                 free(owned);
-                pending_eval_failure("call-argument-target", call_name, target);
+                pending_eval_failure(frame ? frame->context : NULL, "call-argument-target", call_name, target);
                 return -1;
             }
             if (owned[target]) ty_value_free(&args[target]);
@@ -3431,17 +4415,17 @@ static int eval_call(const TyExpr *expr, TyFrame *frame, TyValue *out) {
                 free(args);
                 free(supplied);
                 free(owned);
-                pending_eval_failure("call-argument-evaluation", call_name, target);
+                pending_eval_failure(frame ? frame->context : NULL, "call-argument-evaluation", call_name, target);
                 return -1;
             }
             supplied[target] = true;
         }
-        int rc = execute_function_with_bound_args(g_exec_tokens, g_exec_program, g_exec_statements, call_name, args, supplied, argc, out);
+        int rc = execute_function_with_bound_args(context, call_name, args, supplied, argc, out);
         free_call_arguments(args, owned, argc);
         free(args);
         free(supplied);
         free(owned);
-        if (rc != 0) pending_eval_failure("call-body", call_name, argc);
+        if (rc != 0) pending_eval_failure(frame ? frame->context : NULL, "call-body", call_name, argc);
         return rc;
     }
     return -1;
@@ -3449,6 +4433,7 @@ static int eval_call(const TyExpr *expr, TyFrame *frame, TyValue *out) {
 
 int ty_eval_expr(const TyExpr *expr, TyFrame *frame, TyValue *out) {
     if (!expr || !out) return -1;
+    TyEvalContext *context = frame ? frame->context : NULL;
     switch (expr->kind) {
         case TY_EXPR_NONE: *out = ty_none(); return 0;
         case TY_EXPR_BOOL: *out = ty_bool(expr->bool_value); return 0;
@@ -3484,9 +4469,23 @@ int ty_eval_expr(const TyExpr *expr, TyFrame *frame, TyValue *out) {
                 *out = ty_none();
                 return 0;
             }
-            if (!value) return -1;
-            *out = *value;
-            out->borrowed = true;
+            if (!value) {
+                if (getenv("TYRION_EVAL_TRACE_MISSING_KEYS")) {
+                    fprintf(stderr, "missing-variable function=%s name=%.*s\n",
+                            frame && frame->context && frame->context->function_name ? frame->context->function_name : "<unknown>",
+                            (int)expr->text.len, expr->text.data ? expr->text.data : "");
+                }
+                return -1;
+            }
+            *out = ty_value_retain(value);
+            if (value->kind != TY_VALUE_NONE && out->kind == TY_VALUE_NONE) {
+                if (getenv("TYRION_EVAL_TRACE_MISSING_KEYS")) {
+                    fprintf(stderr, "variable-retain-failed function=%s name=%.*s type=%s\n",
+                            frame && frame->context && frame->context->function_name ? frame->context->function_name : "<unknown>",
+                            (int)expr->text.len, expr->text.data ? expr->text.data : "", ty_value_type_name(value));
+                }
+                return -1;
+            }
             return 0;
         }
         case TY_EXPR_UNARY: {
@@ -3494,6 +4493,7 @@ int ty_eval_expr(const TyExpr *expr, TyFrame *frame, TyValue *out) {
             if (ty_eval_expr(expr->left, frame, &value) != 0) return -1;
             if (expr->op == TY_TOKEN_MINUS && value.kind == TY_VALUE_INT) *out = ty_int(-value.as.i);
             else if (expr->op == TY_TOKEN_MINUS && value.kind == TY_VALUE_FLOAT) *out = ty_float(-value.as.f);
+            else if (expr->op == TY_TOKEN_TILDE && value.kind == TY_VALUE_INT) *out = ty_int(~value.as.i);
             else if (expr->op == TY_TOKEN_KW_NOT) *out = ty_bool(!ty_value_truthy(&value));
             else {
                 ty_value_free(&value);
@@ -3506,16 +4506,30 @@ int ty_eval_expr(const TyExpr *expr, TyFrame *frame, TyValue *out) {
             TyValue left;
             TyValue right;
             if (ty_eval_expr(expr->left, frame, &left) != 0) {
-                pending_eval_failure("binary-left", ty_token_kind_name(expr->op), 0);
+                pending_eval_failure(frame ? frame->context : NULL, "binary-left", ty_token_kind_name(expr->op), 0);
                 return -1;
+            }
+            /* Logical operators must decide whether the right expression is
+               reachable before evaluating it. Besides matching language
+               semantics, this is essential for guarded indexing patterns in
+               the compiler (for example, i < len(items) and items[i] ...). */
+            if (expr->op == TY_TOKEN_KW_AND && !ty_value_truthy(&left)) {
+                ty_value_free(&left);
+                *out = ty_bool(false);
+                return 0;
+            }
+            if (expr->op == TY_TOKEN_KW_OR && ty_value_truthy(&left)) {
+                ty_value_free(&left);
+                *out = ty_bool(true);
+                return 0;
             }
             if (ty_eval_expr(expr->right, frame, &right) != 0) {
                 ty_value_free(&left);
-                pending_eval_failure("binary-right", ty_token_kind_name(expr->op), 1);
+                pending_eval_failure(frame ? frame->context : NULL, "binary-right", ty_token_kind_name(expr->op), 1);
                 return -1;
             }
-            int rc = eval_binary(expr->op, left, right, out);
-            if (rc != 0) pending_eval_failure("binary-operation", ty_token_kind_name(expr->op), 0);
+            int rc = eval_binary(frame ? frame->context : NULL, expr->op, left, right, out);
+            if (rc != 0) pending_eval_failure(frame ? frame->context : NULL, "binary-operation", ty_token_kind_name(expr->op), 0);
             return rc;
         }
         case TY_EXPR_LIST:
@@ -3542,7 +4556,14 @@ int ty_eval_expr(const TyExpr *expr, TyFrame *frame, TyValue *out) {
             for (size_t i = 0; i + 1 < expr->children.len; i += 2) {
                 TyValue key = ty_none();
                 TyValue value = ty_none();
-                if (ty_eval_expr(expr->children.items[i], frame, &key) != 0 || ty_eval_expr(expr->children.items[i + 1], frame, &value) != 0) {
+                int key_rc = ty_eval_expr(expr->children.items[i], frame, &key);
+                int value_rc = key_rc == 0 ? ty_eval_expr(expr->children.items[i + 1], frame, &value) : -1;
+                if (key_rc != 0 || value_rc != 0) {
+                    if (getenv("TYRION_EVAL_TRACE_MISSING_KEYS")) {
+                        fprintf(stderr, "dict-entry-evaluation-failed function=%s entry=%zu key-rc=%d value-rc=%d\n",
+                                frame && frame->context && frame->context->function_name ? frame->context->function_name : "<unknown>",
+                                i / 2, key_rc, value_rc);
+                    }
                     ty_value_free(&key);
                     ty_value_free(&value);
                     ty_value_free(&dict);
@@ -3557,6 +4578,11 @@ int ty_eval_expr(const TyExpr *expr, TyFrame *frame, TyValue *out) {
                     return -1;
                 }
                 if (ty_dict_set(&dict, key_text.data, value) != 0) {
+                    if (getenv("TYRION_EVAL_TRACE_MISSING_KEYS")) {
+                        fprintf(stderr, "dict-entry-publication-failed function=%s entry=%zu key=%s value-type=%s\n",
+                                frame && frame->context && frame->context->function_name ? frame->context->function_name : "<unknown>",
+                                i / 2, key_text.data, ty_value_type_name(&value));
+                    }
                     ty_string_free(&key_text);
                     ty_value_free(&dict);
                     return -1;
@@ -3580,8 +4606,8 @@ int ty_eval_expr(const TyExpr *expr, TyFrame *frame, TyValue *out) {
             memcpy(var, expr->text.data, expr->text.len);
             var[expr->text.len] = '\0';
             TyValue result = ty_list();
-            for (size_t i = 0; i < iterable.as.list.len; i++) {
-                if (frame_set_iteration_value(frame, var, &iterable.as.list.items[i], iterable.borrowed) != 0) {
+            for (size_t i = 0; i < iterable.as.list->len; i++) {
+                if (frame_set_iteration_value(frame, var, &iterable.as.list->items[i]) != 0) {
                     ty_value_free(&iterable);
                     ty_value_free(&result);
                     return -1;
@@ -3626,8 +4652,8 @@ int ty_eval_expr(const TyExpr *expr, TyFrame *frame, TyValue *out) {
             memcpy(var, expr->text.data, expr->text.len);
             var[expr->text.len] = '\0';
             TyValue result = ty_dict();
-            for (size_t i = 0; i < iterable.as.list.len; i++) {
-                if (frame_set_iteration_value(frame, var, &iterable.as.list.items[i], iterable.borrowed) != 0) {
+            for (size_t i = 0; i < iterable.as.list->len; i++) {
+                if (frame_set_iteration_value(frame, var, &iterable.as.list->items[i]) != 0) {
                     ty_value_free(&iterable);
                     ty_value_free(&result);
                     return -1;
@@ -3672,25 +4698,48 @@ int ty_eval_expr(const TyExpr *expr, TyFrame *frame, TyValue *out) {
             TyValue base;
             TyValue idx;
             if (ty_eval_expr(expr->left, frame, &base) != 0) return -1;
-            bool may_borrow_child = base.borrowed;
             if (ty_eval_expr(expr->right, frame, &idx) != 0) {
                 ty_value_free(&base);
                 return -1;
             }
             if ((base.kind == TY_VALUE_LIST || base.kind == TY_VALUE_STRING) && idx.kind != TY_VALUE_INT) {
+                if (getenv("TYRION_EVAL_TRACE_MISSING_KEYS")) {
+                    fprintf(stderr, "index-invalid-index-type function=%s base-type=%s index-type=%s\n",
+                            frame && frame->context && frame->context->function_name ? frame->context->function_name : "<unknown>",
+                            ty_value_type_name(&base), ty_value_type_name(&idx));
+                }
                 ty_value_free(&base);
                 ty_value_free(&idx);
                 return -1;
             }
             int64_t i = idx.kind == TY_VALUE_INT ? idx.as.i : 0;
-            if (base.kind == TY_VALUE_LIST && i >= 0 && (size_t)i < base.as.list.len) value_read_from_owner(&base.as.list.items[i], may_borrow_child, out);
-            else if (base.kind == TY_VALUE_LIST && (i = normalize_index(i, base.as.list.len)) >= 0 && (size_t)i < base.as.list.len) value_read_from_owner(&base.as.list.items[i], may_borrow_child, out);
-            else if (base.kind == TY_VALUE_STRING && (i = normalize_index(i, base.as.s.len)) >= 0 && (size_t)i < base.as.s.len) *out = ty_string_value(ty_string_copy(base.as.s.data + i, 1));
+            if (base.kind == TY_VALUE_LIST && i >= 0 && (size_t)i < base.as.list->len) value_read_from_owner(&base.as.list->items[i], out);
+            else if (base.kind == TY_VALUE_LIST && (i = normalize_index(i, base.as.list->len)) >= 0 && (size_t)i < base.as.list->len) value_read_from_owner(&base.as.list->items[i], out);
+            else if (base.kind == TY_VALUE_LIST) {
+                if (getenv("TYRION_EVAL_TRACE_MISSING_KEYS")) {
+                    fprintf(stderr, "index-out-of-range function=%s index=%lld length=%zu\n", frame && frame->context && frame->context->function_name ? frame->context->function_name : "<unknown>", (long long)i, base.as.list->len);
+                }
+                *out = ty_none();
+            }
+            else if (base.kind == TY_VALUE_STRING && (i = normalize_index(i, base.as.s->len)) >= 0 && (size_t)i < base.as.s->len) *out = ty_string_value(ty_string_copy(base.as.s->data + i, 1));
+            else if (range_value_is(&base) && idx.kind == TY_VALUE_INT) {
+                if (!range_value_at(&base, idx.as.i, out)) *out = ty_none();
+            }
             else if (base.kind == TY_VALUE_DICT || base.kind == TY_VALUE_AST_RECORD) {
                 TyString key = value_to_string(&idx);
                 const TyValue *value = ty_dict_get_const(&base, key.data ? key.data : "");
-                if (value) value_read_from_owner(value, may_borrow_child, out);
-                else *out = ty_none();
+                if (value) value_read_from_owner(value, out);
+                else {
+                    if (getenv("TYRION_EVAL_TRACE_MISSING_KEYS")) {
+                        fprintf(stderr, "missing-key function=%s key=%s keys=", frame && frame->context && frame->context->function_name ? frame->context->function_name : "<unknown>", key.data ? key.data : "");
+                        for (size_t entry_idx = 0; entry_idx < base.as.dict->len; entry_idx++) {
+                            if (entry_idx != 0) fputc(',', stderr);
+                            fwrite(base.as.dict->items[entry_idx].key.data, 1, base.as.dict->items[entry_idx].key.len, stderr);
+                        }
+                        fputc('\n', stderr);
+                    }
+                    *out = ty_none();
+                }
                 ty_string_free(&key);
             }
             else if (base.kind == TY_VALUE_TOKEN_RECORD) {
@@ -3702,7 +4751,14 @@ int ty_eval_expr(const TyExpr *expr, TyFrame *frame, TyValue *out) {
                 else *out = ty_none();
                 ty_string_free(&key);
             }
-            else *out = ty_none();
+            else {
+                if (getenv("TYRION_EVAL_TRACE_MISSING_KEYS")) {
+                    fprintf(stderr, "index-invalid-base function=%s type=%s\n",
+                            frame && frame->context && frame->context->function_name ? frame->context->function_name : "<unknown>",
+                            ty_value_type_name(&base));
+                }
+                *out = ty_none();
+            }
             ty_value_free(&base);
             ty_value_free(&idx);
             return 0;
@@ -3714,7 +4770,7 @@ int ty_eval_expr(const TyExpr *expr, TyFrame *frame, TyValue *out) {
             int64_t end = 0;
             bool has_start = expr->right != NULL;
             bool has_end = expr->children.len > 0;
-            size_t len = base.kind == TY_VALUE_LIST ? base.as.list.len : (base.kind == TY_VALUE_STRING ? base.as.s.len : 0);
+            size_t len = base.kind == TY_VALUE_LIST ? base.as.list->len : (base.kind == TY_VALUE_STRING ? base.as.s->len : 0);
             end = (int64_t)len;
             if (has_start) {
                 TyValue start_value = ty_none();
@@ -3740,11 +4796,11 @@ int ty_eval_expr(const TyExpr *expr, TyFrame *frame, TyValue *out) {
             if (end < start) end = start;
             if (end > (int64_t)len) end = (int64_t)len;
             if (base.kind == TY_VALUE_STRING) {
-                *out = ty_string_value(ty_string_copy(base.as.s.data + start, (size_t)(end - start)));
+                *out = ty_string_value(ty_string_copy(base.as.s->data + start, (size_t)(end - start)));
             } else if (base.kind == TY_VALUE_LIST) {
                 TyValue list = ty_list();
                 for (int64_t i = start; i < end; i++) {
-                    if (append_sequence_item(&list, ty_value_clone(&base.as.list.items[i])) != 0) {
+                    if (append_sequence_item(&list, ty_value_clone(&base.as.list->items[i])) != 0) {
                         ty_value_free(&list);
                         ty_value_free(&base);
                         return -1;
@@ -3762,6 +4818,13 @@ int ty_eval_expr(const TyExpr *expr, TyFrame *frame, TyValue *out) {
         case TY_EXPR_ATTR: {
             TyValue base = ty_none();
             if (ty_eval_expr(expr->left, frame, &base) != 0) return -1;
+            if (range_value_is(&base)) {
+                int64_t field = 0;
+                if (range_value_field(&base, expr->text.data ? expr->text.data : "", &field)) *out = ty_int(field);
+                else *out = ty_none();
+                ty_value_free(&base);
+                return 0;
+            }
             if (base.kind == TY_VALUE_OBJECT) {
                 const TyValue *attr = ty_object_attr_get_const(&base, expr->text.data ? expr->text.data : "");
                 *out = attr ? ty_value_clone(attr) : ty_none();
@@ -3796,9 +4859,9 @@ int ty_eval_expr(const TyExpr *expr, TyFrame *frame, TyValue *out) {
                         if (key_text.data) container = ty_dict_get(owner, key_text.data);
                         ty_string_free(&key_text);
                     } else if (owner->kind == TY_VALUE_LIST && key.kind == TY_VALUE_INT) {
-                        int64_t index = normalize_index(key.as.i, owner->as.list.len);
-                        if (index >= 0 && (size_t)index < owner->as.list.len) {
-                            container = &owner->as.list.items[index];
+                        int64_t index = normalize_index(key.as.i, owner->as.list->len);
+                        if (index >= 0 && (size_t)index < owner->as.list->len) {
+                            container = &owner->as.list->items[index];
                         }
                     }
                     ty_value_free(&key);
@@ -3807,8 +4870,8 @@ int ty_eval_expr(const TyExpr *expr, TyFrame *frame, TyValue *out) {
                     TyValue item = ty_none();
                     if (ty_eval_expr(expr->children.items[0], frame, &item) != 0) return -1;
                     if (method_name_is(expr, "remove")) {
-                        for (size_t i = 0; i < container->as.list.len; i++) {
-                            if (value_equal_shallow(&container->as.list.items[i], &item)) {
+                        for (size_t i = 0; i < container->as.list->len; i++) {
+                            if (value_equal_shallow(&container->as.list->items[i], &item)) {
                                 if (ty_list_remove_at(container, i, NULL) != 0) {
                                     ty_value_free(&item);
                                     return -1;
@@ -3821,16 +4884,634 @@ int ty_eval_expr(const TyExpr *expr, TyFrame *frame, TyValue *out) {
                         ty_value_free(&item);
                         return -1;
                     }
-                    *out = *container;
-                    out->borrowed = true;
+                    *out = ty_value_retain(container);
                     return 0;
                 }
             }
             TyValue base;
-            if (ty_eval_expr(expr->left, frame, &base) != 0) return -1;
-            if (base.kind == TY_VALUE_STRING && method_name_is(expr, "strip") && expr->children.len == 0) {
-                *out = ty_string_value(ty_string_strip(base.as.s));
+            /* Large compiler strings are commonly replaced on a plain local
+             * variable (for example, while assembling the native lexer). A
+             * A retained receiver shares immutable backing storage without
+             * copying the complete string. The linear replace result is
+             * newly allocated and never mutates that shared receiver. */
+            const TyValue *replace_receiver = NULL;
+            if (method_name_is(expr, "replace") && expr->left && expr->left->kind == TY_EXPR_VAR) {
+                replace_receiver = ty_frame_lookup_const(frame, expr->left->text.data);
+            }
+            if (replace_receiver && replace_receiver->kind == TY_VALUE_STRING) {
+                base = ty_value_retain(replace_receiver);
+            } else if (ty_eval_expr(expr->left, frame, &base) != 0) {
+                return -1;
+            }
+            if (range_value_is(&base) && (method_name_is(expr, "count") || method_name_is(expr, "index"))) {
+                if (expr->children.len != 1) {
+                    ty_value_free(&base);
+                    return -1;
+                }
+                TyValue needle = ty_none();
+                if (ty_eval_expr(expr->children.items[0], frame, &needle) != 0 || needle.kind != TY_VALUE_INT) {
+                    ty_value_free(&needle); ty_value_free(&base); return -1;
+                }
+                int64_t length = 0;
+                if (!range_value_length(&base, &length)) { ty_value_free(&needle); ty_value_free(&base); return -1; }
+                int64_t start = 0, stop = length;
+                int64_t found = -1;
+                for (int64_t i = start; i < stop; i++) {
+                    TyValue item = ty_none();
+                    if (!range_value_at(&base, i, &item)) continue;
+                    if (item.as.i == needle.as.i) { found = i; ty_value_free(&item); break; }
+                    ty_value_free(&item);
+                }
+                ty_value_free(&needle); ty_value_free(&base);
+                if (method_name_is(expr, "count")) *out = ty_int(found < 0 ? 0 : 1);
+                else if (found < 0) { pending_raise_set(frame ? frame->context : NULL, ty_string_value(ty_string_from_cstr("ValueError: range object.index(x): x not in range"))); return -1; }
+                else *out = ty_int(found);
+                return 0;
+            }
+            if (base.kind == TY_VALUE_LIST && method_name_is(expr, "count") && expr->children.len == 1) {
+                TyValue needle = ty_none();
+                if (ty_eval_expr(expr->children.items[0], frame, &needle) != 0) {
+                    ty_value_free(&base);
+                    return -1;
+                }
+                size_t count = 0;
+                for (size_t i = 0; i < base.as.list->len; i++) {
+                    if (value_equal_shallow(&base.as.list->items[i], &needle)) count++;
+                }
+                ty_value_free(&needle);
                 ty_value_free(&base);
+                *out = ty_int((int64_t)count);
+                return 0;
+            }
+            if (base.kind == TY_VALUE_LIST && method_name_is(expr, "index") && expr->children.len >= 1 && expr->children.len <= 3) {
+                TyValue needle = ty_none();
+                if (ty_eval_expr(expr->children.items[0], frame, &needle) != 0) {
+                    ty_value_free(&base);
+                    return -1;
+                }
+                int64_t start = 0;
+                int64_t stop = (int64_t)base.as.list->len;
+                TyValue bound = ty_none();
+                if (expr->children.len >= 2) {
+                    if (ty_eval_expr(expr->children.items[1], frame, &bound) != 0 || bound.kind != TY_VALUE_INT) {
+                        ty_value_free(&bound);
+                        ty_value_free(&needle);
+                        ty_value_free(&base);
+                        return -1;
+                    }
+                    start = bound.as.i;
+                    ty_value_free(&bound);
+                }
+                if (expr->children.len == 3) {
+                    if (ty_eval_expr(expr->children.items[2], frame, &bound) != 0 || bound.kind != TY_VALUE_INT) {
+                        ty_value_free(&bound);
+                        ty_value_free(&needle);
+                        ty_value_free(&base);
+                        return -1;
+                    }
+                    stop = bound.as.i;
+                    ty_value_free(&bound);
+                }
+                if (start < 0) start += (int64_t)base.as.list->len;
+                if (stop < 0) stop += (int64_t)base.as.list->len;
+                if (start < 0) start = 0;
+                if (stop > (int64_t)base.as.list->len) stop = (int64_t)base.as.list->len;
+                if (start > stop) start = stop;
+                int64_t found = -1;
+                for (int64_t i = start; i < stop; i++) {
+                    if (value_equal_shallow(&base.as.list->items[i], &needle)) {
+                        found = i;
+                        break;
+                    }
+                }
+                ty_value_free(&bound);
+                ty_value_free(&needle);
+                ty_value_free(&base);
+                if (found < 0) return -1;
+                *out = ty_int(found);
+                return 0;
+            }
+            if (base.kind == TY_VALUE_DICT && method_name_is(expr, "get") &&
+                expr->children.len >= 1 && expr->children.len <= 2) {
+                TyValue key = ty_none();
+                if (ty_eval_expr(expr->children.items[0], frame, &key) != 0 || key.kind != TY_VALUE_STRING) {
+                    ty_value_free(&key);
+                    ty_value_free(&base);
+                    return -1;
+                }
+                TyValue result = ty_none();
+                for (size_t i = 0; i < base.as.dict->len; i++) {
+                    TyDictEntry *item = &base.as.dict->items[i];
+                    if (item->key.len == key.as.s->len &&
+                        memcmp(item->key.data, key.as.s->data, key.as.s->len) == 0) {
+                        result = ty_value_clone(item->value);
+                        break;
+                    }
+                }
+                if (result.kind == TY_VALUE_NONE && expr->children.len == 2) {
+                    ty_value_free(&result);
+                    if (ty_eval_expr(expr->children.items[1], frame, &result) != 0) {
+                        ty_value_free(&key);
+                        ty_value_free(&base);
+                        return -1;
+                    }
+                }
+                ty_value_free(&key);
+                ty_value_free(&base);
+                *out = result;
+                return 0;
+            }
+            if (base.kind == TY_VALUE_DICT && method_name_is(expr, "values") && expr->children.len == 0) {
+                TyValue values = ty_list();
+                for (size_t i = 0; i < base.as.dict->len; i++) {
+                    if (ty_list_append(&values, ty_value_clone(base.as.dict->items[i].value)) != 0) {
+                        ty_value_free(&values);
+                        ty_value_free(&base);
+                        return -1;
+                    }
+                }
+                ty_value_free(&base);
+                *out = values;
+                return 0;
+            }
+            if (base.kind == TY_VALUE_DICT && method_name_is(expr, "pop") &&
+                call_positional_count(expr) >= 1 && call_positional_count(expr) <= 2) {
+                TyValue key = ty_none();
+                const TyExpr *key_expr = call_positional_child(expr, 0);
+                if (!key_expr || ty_eval_expr(key_expr, frame, &key) != 0 || key.kind != TY_VALUE_STRING) {
+                    ty_value_free(&key);
+                    ty_value_free(&base);
+                    return -1;
+                }
+                size_t found = base.as.dict->len;
+                for (size_t i = 0; i < base.as.dict->len; i++) {
+                    TyDictEntry *entry = &base.as.dict->items[i];
+                    if (entry->key.len == key.as.s->len && memcmp(entry->key.data, key.as.s->data, key.as.s->len) == 0) {
+                        found = i;
+                        break;
+                    }
+                }
+                ty_value_free(&key);
+                if (found == base.as.dict->len) {
+                    if (call_positional_count(expr) == 2) {
+                        TyValue fallback = ty_none();
+                        if (ty_eval_expr(call_positional_child(expr, 1), frame, &fallback) != 0) {
+                            ty_value_free(&fallback);
+                            ty_value_free(&base);
+                            return -1;
+                        }
+                        ty_value_free(&base);
+                        *out = fallback;
+                        return 0;
+                    }
+                    ty_value_free(&base);
+                    return -1;
+                }
+                TyValue result = ty_value_clone(base.as.dict->items[found].value);
+                TyValue replacement = ty_dict();
+                for (size_t i = 0; i < base.as.dict->len; i++) {
+                    if (i == found) continue;
+                    if (ty_dict_set(&replacement, base.as.dict->items[i].key.data,
+                                    ty_value_clone(base.as.dict->items[i].value)) != 0) {
+                        ty_value_free(&result);
+                        ty_value_free(&replacement);
+                        ty_value_free(&base);
+                        return -1;
+                    }
+                }
+                ty_value_free(&base);
+                base = replacement;
+                char base_name[256];
+                if (expr_var_name_copy(expr->left, base_name, sizeof(base_name)) &&
+                    ty_frame_set_local(frame, base_name, ty_value_clone(&base)) != 0) {
+                    ty_value_free(&result);
+                    ty_value_free(&replacement);
+                    ty_value_free(&base);
+                    return -1;
+                }
+                ty_value_free(&base);
+                *out = result;
+                return 0;
+            }
+            if (base.kind == TY_VALUE_DICT && method_name_is(expr, "setdefault") &&
+                call_positional_count(expr) >= 1 && call_positional_count(expr) <= 2) {
+                TyValue key = ty_none();
+                if (ty_eval_expr(call_positional_child(expr, 0), frame, &key) != 0 || key.kind != TY_VALUE_STRING) {
+                    ty_value_free(&key);
+                    ty_value_free(&base);
+                    return -1;
+                }
+                for (size_t i = 0; i < base.as.dict->len; i++) {
+                    TyDictEntry *entry = &base.as.dict->items[i];
+                    if (entry->key.len == key.as.s->len && memcmp(entry->key.data, key.as.s->data, key.as.s->len) == 0) {
+                        *out = ty_value_clone(entry->value);
+                        ty_value_free(&key);
+                        ty_value_free(&base);
+                        return 0;
+                    }
+                }
+                TyValue value = ty_none();
+                if (call_positional_count(expr) == 2 && ty_eval_expr(call_positional_child(expr, 1), frame, &value) != 0) {
+                    ty_value_free(&key);
+                    ty_value_free(&base);
+                    ty_value_free(&value);
+                    return -1;
+                }
+                if (ty_dict_set(&base, key.as.s->data, ty_value_clone(&value)) != 0) {
+                    ty_value_free(&key);
+                    ty_value_free(&base);
+                    ty_value_free(&value);
+                    return -1;
+                }
+                char base_name[256];
+                if (expr_var_name_copy(expr->left, base_name, sizeof(base_name)) &&
+                    ty_frame_set_local(frame, base_name, ty_value_clone(&base)) != 0) {
+                    ty_value_free(&key);
+                    ty_value_free(&base);
+                    ty_value_free(&value);
+                    return -1;
+                }
+                ty_value_free(&key);
+                ty_value_free(&base);
+                *out = value;
+                return 0;
+            }
+            if (base.kind == TY_VALUE_DICT && method_name_is(expr, "clear") && expr->children.len == 0) {
+                TyValue replacement = ty_dict();
+                char base_name[256];
+                if (expr_var_name_copy(expr->left, base_name, sizeof(base_name)) &&
+                    ty_frame_set_local(frame, base_name, ty_value_clone(&replacement)) != 0) {
+                    ty_value_free(&replacement);
+                    ty_value_free(&base);
+                    return -1;
+                }
+                ty_value_free(&replacement);
+                ty_value_free(&base);
+                *out = ty_none();
+                return 0;
+            }
+            if (base.kind == TY_VALUE_DICT && method_name_is(expr, "copy") && expr->children.len == 0) {
+                TyValue copy = ty_dict();
+                for (size_t i = 0; i < base.as.dict->len; i++) {
+                    if (ty_dict_set(&copy, base.as.dict->items[i].key.data,
+                                    ty_value_clone(base.as.dict->items[i].value)) != 0) {
+                        ty_value_free(&copy);
+                        ty_value_free(&base);
+                        return -1;
+                    }
+                }
+                ty_value_free(&base);
+                *out = copy;
+                return 0;
+            }
+            if (base.kind == TY_VALUE_DICT && method_name_is(expr, "popitem") && expr->children.len == 0) {
+                if (base.as.dict->len == 0) {
+                    ty_value_free(&base);
+                    return -1;
+                }
+                size_t found = base.as.dict->len - 1;
+                TyValue key = ty_string_value(ty_string_from_cstr(base.as.dict->items[found].key.data));
+                TyValue value = ty_value_clone(base.as.dict->items[found].value);
+                TyValue result = ty_list();
+                if (ty_list_append(&result, key) != 0 || ty_list_append(&result, value) != 0) {
+                    ty_value_free(&result);
+                    ty_value_free(&base);
+                    return -1;
+                }
+                TyValue replacement = ty_dict();
+                for (size_t i = 0; i < found; i++) {
+                    if (ty_dict_set(&replacement, base.as.dict->items[i].key.data,
+                                    ty_value_clone(base.as.dict->items[i].value)) != 0) {
+                        ty_value_free(&result);
+                        ty_value_free(&replacement);
+                        ty_value_free(&base);
+                        return -1;
+                    }
+                }
+                char base_name[256];
+                if (expr_var_name_copy(expr->left, base_name, sizeof(base_name)) &&
+                    ty_frame_set_local(frame, base_name, ty_value_clone(&replacement)) != 0) {
+                    ty_value_free(&result);
+                    ty_value_free(&replacement);
+                    ty_value_free(&base);
+                    return -1;
+                }
+                ty_value_free(&replacement);
+                ty_value_free(&base);
+                *out = result;
+                return 0;
+            }
+            if (base.kind == TY_VALUE_DICT && method_name_is(expr, "fromkeys") &&
+                call_positional_count(expr) >= 1 && call_positional_count(expr) <= 2) {
+                TyValue keys = ty_none();
+                if (ty_eval_expr(call_positional_child(expr, 0), frame, &keys) != 0) {
+                    ty_value_free(&keys);
+                    ty_value_free(&base);
+                    return -1;
+                }
+                TyValue value = ty_none();
+                if (call_positional_count(expr) == 2 && ty_eval_expr(call_positional_child(expr, 1), frame, &value) != 0) {
+                    ty_value_free(&keys);
+                    ty_value_free(&base);
+                    ty_value_free(&value);
+                    return -1;
+                }
+                TyValue result = ty_dict();
+                if (keys.kind == TY_VALUE_LIST) {
+                    for (size_t i = 0; i < keys.as.list->len; i++) {
+                        if (keys.as.list->items[i].kind != TY_VALUE_STRING || ty_dict_set(&result, keys.as.list->items[i].as.s->data, ty_value_clone(&value)) != 0) {
+                            ty_value_free(&keys); ty_value_free(&value); ty_value_free(&result); ty_value_free(&base); return -1;
+                        }
+                    }
+                }
+                ty_value_free(&keys);
+                ty_value_free(&value);
+                ty_value_free(&base);
+                *out = result;
+                return 0;
+            }
+            if (base.kind == TY_VALUE_DICT && method_name_is(expr, "update") && call_positional_count(expr) <= 1) {
+                if (ty_value_make_unique(&base) != 0) {
+                    ty_value_free(&base);
+                    return -1;
+                }
+                const TyExpr *other_expr = call_positional_child(expr, 0);
+                if (other_expr) {
+                    TyValue other = ty_none();
+                    if (ty_eval_expr(other_expr, frame, &other) != 0 || other.kind != TY_VALUE_DICT) {
+                        ty_value_free(&other);
+                        ty_value_free(&base);
+                        return -1;
+                    }
+                    for (size_t i = 0; i < other.as.dict->len; i++) {
+                        TyDictEntry *entry = &other.as.dict->items[i];
+                        if (ty_dict_set(&base, entry->key.data, ty_value_clone(entry->value)) != 0) {
+                            ty_value_free(&other);
+                            ty_value_free(&base);
+                            return -1;
+                        }
+                    }
+                    ty_value_free(&other);
+                }
+                for (size_t i = 0; i < expr->children.len; i++) {
+                    const TyExpr *child = expr->children.items[i];
+                    if (child->kind != TY_EXPR_KWARG) continue;
+                    TyValue value = ty_none();
+                    if (ty_eval_expr(child->left, frame, &value) != 0 || ty_dict_set(&base, child->text.data, value) != 0) {
+                        ty_value_free(&value);
+                        ty_value_free(&base);
+                        return -1;
+                    }
+                }
+                char base_name[256];
+                if (expr_var_name_copy(expr->left, base_name, sizeof(base_name)) &&
+                    ty_frame_set_local(frame, base_name, ty_value_clone(&base)) != 0) {
+                    ty_value_free(&base);
+                    return -1;
+                }
+                ty_value_free(&base);
+                *out = ty_none();
+                return 0;
+            }
+            if (base.kind == TY_VALUE_LIST && method_name_is(expr, "reverse") && expr->children.len == 0) {
+                if (ty_value_make_unique(&base) != 0) return -1;
+                for (size_t i = 0, j = base.as.list->len ? base.as.list->len - 1 : 0; i < j; i++, j--) {
+                    TyValue swap = base.as.list->items[i];
+                    base.as.list->items[i] = base.as.list->items[j];
+                    base.as.list->items[j] = swap;
+                }
+                char base_name[256];
+                if (expr_var_name_copy(expr->left, base_name, sizeof(base_name))) {
+                    if (ty_frame_set_local(frame, base_name, ty_value_clone(&base)) != 0) {
+                        ty_value_free(&base);
+                        return -1;
+                    }
+                }
+                ty_value_free(&base);
+                *out = ty_none();
+                return 0;
+            }
+            if (base.kind == TY_VALUE_LIST && method_name_is(expr, "sort") &&
+                expr->children.len <= 2) {
+                bool reverse = false;
+                const TyExpr *key_expr = call_kwarg_child(expr, "key");
+                const TyExpr *reverse_expr = call_kwarg_child(expr, "reverse");
+                if (!key_expr && expr->children.len >= 1) key_expr = call_positional_child(expr, 0);
+                if (!reverse_expr && expr->children.len >= 2) reverse_expr = call_positional_child(expr, 1);
+                if (key_expr && key_expr->kind != TY_EXPR_LAMBDA && key_expr->kind != TY_EXPR_NONE) {
+                    ty_value_free(&base);
+                    return -1;
+                }
+                if (reverse_expr) {
+                    TyValue flag = ty_none();
+                    if (ty_eval_expr(reverse_expr, frame, &flag) != 0 || flag.kind != TY_VALUE_BOOL) {
+                        ty_value_free(&flag);
+                        ty_value_free(&base);
+                        return -1;
+                    }
+                    reverse = flag.as.b;
+                    ty_value_free(&flag);
+                }
+                if (ty_value_make_unique(&base) != 0) return -1;
+                for (size_t i = 0; i < base.as.list->len; i++) {
+                    for (size_t j = i + 1; j < base.as.list->len; j++) {
+                        TyValue left_key = ty_value_clone(&base.as.list->items[i]);
+                        TyValue right_key = ty_value_clone(&base.as.list->items[j]);
+                        if (key_expr && key_expr->kind == TY_EXPR_LAMBDA) {
+                            ty_value_free(&left_key);
+                            ty_value_free(&right_key);
+                            left_key = ty_none();
+                            right_key = ty_none();
+                            if (eval_lambda_key(key_expr, frame, &base.as.list->items[i], &left_key) != 0 ||
+                                eval_lambda_key(key_expr, frame, &base.as.list->items[j], &right_key) != 0) {
+                                ty_value_free(&left_key);
+                                ty_value_free(&right_key);
+                                ty_value_free(&base);
+                                return -1;
+                            }
+                        }
+                        int cmp = 0;
+                        if (compare_values(&left_key, &right_key, &cmp) != 0) {
+                            ty_value_free(&left_key);
+                            ty_value_free(&right_key);
+                            ty_value_free(&base);
+                            return -1;
+                        }
+                        ty_value_free(&left_key);
+                        ty_value_free(&right_key);
+                        if ((!reverse && cmp > 0) || (reverse && cmp < 0)) {
+                            TyValue swap = base.as.list->items[i];
+                            base.as.list->items[i] = base.as.list->items[j];
+                            base.as.list->items[j] = swap;
+                        }
+                    }
+                }
+                char base_name[256];
+                if (expr_var_name_copy(expr->left, base_name, sizeof(base_name))) {
+                    if (ty_frame_set_local(frame, base_name, ty_value_clone(&base)) != 0) {
+                        ty_value_free(&base);
+                        return -1;
+                    }
+                }
+                ty_value_free(&base);
+                *out = ty_none();
+                return 0;
+            }
+            if (base.kind == TY_VALUE_STRING && method_name_is(expr, "strip") && expr->children.len == 0) {
+                *out = ty_string_value(ty_string_strip(value_string_span(&base)));
+                ty_value_free(&base);
+                return 0;
+            }
+            /* Keep the bootstrap implementation of find() native as well.
+             * The compiler's streamed writer uses it to locate a small
+             * assembly template inside multi-megabyte fragments; evaluating
+             * the portable Tyrion helper there would re-enter the interpreter
+             * and lose the fast path. */
+            if (base.kind == TY_VALUE_STRING && method_name_is(expr, "find") &&
+                call_positional_count(expr) >= 1 && call_positional_count(expr) <= 3) {
+                TyValue needle = ty_none();
+                if (ty_eval_expr(call_positional_child(expr, 0), frame, &needle) != 0 ||
+                    needle.kind != TY_VALUE_STRING) {
+                    ty_value_free(&needle);
+                    ty_value_free(&base);
+                    return -1;
+                }
+                int64_t length = (int64_t)base.as.s->len;
+                int64_t start = 0;
+                int64_t end = length;
+                if (call_positional_count(expr) >= 2) {
+                    TyValue value = ty_none();
+                    if (ty_eval_expr(call_positional_child(expr, 1), frame, &value) != 0 ||
+                        value.kind != TY_VALUE_INT) {
+                        ty_value_free(&value);
+                        ty_value_free(&needle);
+                        ty_value_free(&base);
+                        return -1;
+                    }
+                    start = value.as.i;
+                    ty_value_free(&value);
+                }
+                if (call_positional_count(expr) == 3) {
+                    TyValue value = ty_none();
+                    if (ty_eval_expr(call_positional_child(expr, 2), frame, &value) != 0 ||
+                        value.kind != TY_VALUE_INT) {
+                        ty_value_free(&value);
+                        ty_value_free(&needle);
+                        ty_value_free(&base);
+                        return -1;
+                    }
+                    end = value.as.i;
+                    ty_value_free(&value);
+                }
+                if (start < 0) start = start + length;
+                if (end < 0) end = end + length;
+                if (start < 0) start = 0;
+                if (start > length) start = length;
+                if (end < 0) end = 0;
+                if (end > length) end = length;
+                int64_t found = -1;
+                if (start <= end && needle.as.s->len <= (size_t)(end - start)) {
+                    if (needle.as.s->len == 0) {
+                        found = start;
+                    } else {
+                        int64_t cursor = start;
+                        while (cursor <= end - (int64_t)needle.as.s->len) {
+                            if (memcmp(base.as.s->data + cursor, needle.as.s->data, needle.as.s->len) == 0) {
+                                found = cursor;
+                                break;
+                            }
+                            cursor++;
+                        }
+                    }
+                }
+                ty_value_free(&needle);
+                ty_value_free(&base);
+                *out = ty_int(found);
+                return 0;
+            }
+            /* The portable Tyrion implementation is intentionally simple,
+             * but the bootstrap compiler applies replace() to multi-megabyte
+             * generated assembly.  Repeated `result = result + ...` turns
+             * that into quadratic copying and can fail before the native
+             * successor is emitted.  Keep the same bounded semantics while
+             * constructing the result in one allocation here. */
+            if (base.kind == TY_VALUE_STRING && method_name_is(expr, "replace") &&
+                call_positional_count(expr) >= 2 && call_positional_count(expr) <= 3) {
+                TyValue old = ty_none();
+                TyValue replacement = ty_none();
+                const TyExpr *old_expr = call_positional_child(expr, 0);
+                const TyExpr *replacement_expr = call_positional_child(expr, 1);
+                if (!old_expr || !replacement_expr || ty_eval_expr(old_expr, frame, &old) != 0 ||
+                    ty_eval_expr(replacement_expr, frame, &replacement) != 0 ||
+                    old.kind != TY_VALUE_STRING || replacement.kind != TY_VALUE_STRING || old.as.s->len == 0) {
+                    ty_value_free(&old);
+                    ty_value_free(&replacement);
+                    ty_value_free(&base);
+                    return -1;
+                }
+                int64_t limit = -1;
+                if (call_positional_count(expr) == 3) {
+                    TyValue limit_value = ty_none();
+                    if (ty_eval_expr(call_positional_child(expr, 2), frame, &limit_value) != 0 || limit_value.kind != TY_VALUE_INT) {
+                        ty_value_free(&limit_value);
+                        ty_value_free(&old);
+                        ty_value_free(&replacement);
+                        ty_value_free(&base);
+                        return -1;
+                    }
+                    limit = limit_value.as.i;
+                    ty_value_free(&limit_value);
+                }
+                size_t matches = 0;
+                size_t cursor = 0;
+                while (cursor + old.as.s->len <= base.as.s->len && (limit < 0 || (int64_t)matches < limit)) {
+                    if (memcmp(base.as.s->data + cursor, old.as.s->data, old.as.s->len) == 0) {
+                        matches++;
+                        cursor += old.as.s->len;
+                    } else {
+                        cursor++;
+                    }
+                }
+                size_t result_len = base.as.s->len;
+                if (matches > 0) {
+                    size_t removed = matches * old.as.s->len;
+                    if (replacement.as.s->len >= old.as.s->len) {
+                        size_t added = matches * (replacement.as.s->len - old.as.s->len);
+                        if (result_len > SIZE_MAX - added) {
+                            ty_value_free(&old); ty_value_free(&replacement); ty_value_free(&base); return -1;
+                        }
+                        result_len += added;
+                    } else {
+                        result_len -= removed - matches * replacement.as.s->len;
+                    }
+                }
+                TyString result_text = {0};
+                result_text.data = (char *)malloc(result_len + 1u);
+                result_text.len = result_len;
+                if (!result_text.data) {
+                    ty_value_free(&old); ty_value_free(&replacement); ty_value_free(&base); return -1;
+                }
+                size_t source = 0;
+                size_t destination = 0;
+                size_t replaced = 0;
+                while (source < base.as.s->len) {
+                    if (source + old.as.s->len <= base.as.s->len &&
+                        (limit < 0 || (int64_t)replaced < limit) &&
+                        memcmp(base.as.s->data + source, old.as.s->data, old.as.s->len) == 0) {
+                        memcpy(result_text.data + destination, replacement.as.s->data, replacement.as.s->len);
+                        destination += replacement.as.s->len;
+                        source += old.as.s->len;
+                        replaced++;
+                    } else {
+                        result_text.data[destination++] = base.as.s->data[source++];
+                    }
+                }
+                result_text.len = destination;
+                result_text.data[destination] = '\0';
+                ty_value_free(&old);
+                ty_value_free(&replacement);
+                ty_value_free(&base);
+                *out = ty_string_value(result_text);
                 return 0;
             }
             if (base.kind == TY_VALUE_STRING && method_name_is(expr, "split") && expr->children.len == 1) {
@@ -3841,7 +5522,7 @@ int ty_eval_expr(const TyExpr *expr, TyFrame *frame, TyValue *out) {
                 }
                 TyString sep_text = value_to_string(&sep);
                 ty_value_free(&sep);
-                int rc = split_string_value(base.as.s, sep_text, out);
+                int rc = split_string_value(value_string_span(&base), sep_text, out);
                 ty_string_free(&sep_text);
                 ty_value_free(&base);
                 return rc;
@@ -3854,7 +5535,7 @@ int ty_eval_expr(const TyExpr *expr, TyFrame *frame, TyValue *out) {
                 }
                 TyString suffix_text = value_to_string(&suffix);
                 ty_value_free(&suffix);
-                *out = ty_bool(ty_string_ends_with(base.as.s, suffix_text));
+                *out = ty_bool(ty_string_ends_with(value_string_span(&base), suffix_text));
                 ty_string_free(&suffix_text);
                 ty_value_free(&base);
                 return 0;
@@ -3867,7 +5548,7 @@ int ty_eval_expr(const TyExpr *expr, TyFrame *frame, TyValue *out) {
                 }
                 TyString prefix_text = value_to_string(&prefix);
                 ty_value_free(&prefix);
-                *out = ty_bool(ty_string_starts_with(base.as.s, prefix_text));
+                *out = ty_bool(ty_string_starts_with(value_string_span(&base), prefix_text));
                 ty_string_free(&prefix_text);
                 ty_value_free(&base);
                 return 0;
@@ -3878,17 +5559,80 @@ int ty_eval_expr(const TyExpr *expr, TyFrame *frame, TyValue *out) {
                     ty_value_free(&base);
                     return -1;
                 }
-                if (ty_value_detach(&base) != 0 || ty_list_append(&base, item) != 0) {
+                char base_name[256];
+                /* A method receiver which is a local name is evaluated as a
+                 * retained value. Making that temporary receiver unique would
+                 * therefore detach even when the frame is its sole owner.
+                 * That turns a simple `rows.append(row)` loop into a deep copy
+                 * of every previously appended row on every turn.
+                 *
+                 * Borrow the local owner after dropping the temporary retain.
+                 * ty_list_append still detaches when a real alias exists, so
+                 * this preserves copy-on-write semantics for `alias = rows`;
+                 * it merely avoids inventing an alias for a direct-local
+                 * receiver. Globals intentionally retain the replacement path:
+                 * an unqualified method mutation in a function must not mutate
+                 * a global binding in place. */
+                if (expr_var_name_copy(expr->left, base_name, sizeof(base_name))) {
+                    TyValue *local_base = ty_env_get(&frame->locals, base_name);
+                    if (local_base && local_base->kind == TY_VALUE_LIST &&
+                        local_base->as.list == base.as.list) {
+                        ty_value_free(&base);
+                        if (ty_list_append(local_base, item) != 0) {
+                            ty_value_free(&item);
+                            return -1;
+                        }
+                        *out = ty_value_retain(local_base);
+                        if (local_base->kind != TY_VALUE_NONE && out->kind == TY_VALUE_NONE) return -1;
+                        return 0;
+                    }
+                }
+                if (ty_value_make_unique(&base) != 0 || ty_list_append(&base, item) != 0) {
                     ty_value_free(&item);
                     ty_value_free(&base);
                     return -1;
                 }
-                char base_name[256];
                 if (expr_var_name_copy(expr->left, base_name, sizeof(base_name))) {
-                    if (ty_frame_set_local(frame, base_name, ty_value_clone(&base)) != 0) {
+                    if (frame_set_iteration_value(frame, base_name, &base) != 0) {
                         ty_value_free(&base);
                         return -1;
                     }
+                }
+                *out = base;
+                return 0;
+            }
+            if (base.kind == TY_VALUE_LIST && method_name_is(expr, "insert") && expr->children.len == 2) {
+                TyValue index = ty_none();
+                TyValue item = ty_none();
+                if (ty_eval_expr(expr->children.items[0], frame, &index) != 0 || index.kind != TY_VALUE_INT ||
+                    ty_eval_expr(expr->children.items[1], frame, &item) != 0) {
+                    ty_value_free(&index);
+                    ty_value_free(&item);
+                    ty_value_free(&base);
+                    return -1;
+                }
+                int64_t position = index.as.i;
+                ty_value_free(&index);
+                size_t old_len = base.as.list->len;
+                if (position < 0) position += (int64_t)old_len;
+                if (position < 0) position = 0;
+                if ((uint64_t)position > old_len) position = (int64_t)old_len;
+                if (ty_value_make_unique(&base) != 0 || ty_list_append(&base, ty_none()) != 0) {
+                    ty_value_free(&item);
+                    ty_value_free(&base);
+                    return -1;
+                }
+                size_t insert_at = (size_t)position;
+                if (insert_at < old_len) {
+                    memmove(&base.as.list->items[insert_at + 1], &base.as.list->items[insert_at],
+                            (old_len - insert_at) * sizeof(TyValue));
+                }
+                base.as.list->items[insert_at] = item;
+                char base_name[256];
+                if (expr_var_name_copy(expr->left, base_name, sizeof(base_name)) &&
+                    frame_set_iteration_value(frame, base_name, &base) != 0) {
+                    ty_value_free(&base);
+                    return -1;
                 }
                 *out = base;
                 return 0;
@@ -3899,12 +5643,12 @@ int ty_eval_expr(const TyExpr *expr, TyFrame *frame, TyValue *out) {
                     ty_value_free(&base);
                     return -1;
                 }
-                if (ty_value_detach(&base) != 0) {
+                if (ty_value_make_unique(&base) != 0) {
                     ty_value_free(&needle);
                     return -1;
                 }
-                for (size_t i = 0; i < base.as.list.len; i++) {
-                    if (value_equal_shallow(&base.as.list.items[i], &needle)) {
+                for (size_t i = 0; i < base.as.list->len; i++) {
+                    if (value_equal_shallow(&base.as.list->items[i], &needle)) {
                         if (ty_list_remove_at(&base, i, NULL) != 0) {
                             ty_value_free(&needle);
                             ty_value_free(&base);
@@ -3926,8 +5670,8 @@ int ty_eval_expr(const TyExpr *expr, TyFrame *frame, TyValue *out) {
             }
             if (base.kind == TY_VALUE_DICT && method_name_is(expr, "keys") && expr->children.len == 0) {
                 TyValue keys = ty_list();
-                for (size_t i = 0; i < base.as.dict.len; i++) {
-                    if (ty_list_append(&keys, ty_string_value(ty_string_copy(base.as.dict.items[i].key.data, base.as.dict.items[i].key.len))) != 0) {
+                for (size_t i = 0; i < base.as.dict->len; i++) {
+                    if (ty_list_append(&keys, ty_string_value(ty_string_copy(base.as.dict->items[i].key.data, base.as.dict->items[i].key.len))) != 0) {
                         ty_value_free(&keys);
                         ty_value_free(&base);
                         return -1;
@@ -3939,10 +5683,10 @@ int ty_eval_expr(const TyExpr *expr, TyFrame *frame, TyValue *out) {
             }
             if (base.kind == TY_VALUE_DICT && method_name_is(expr, "items") && expr->children.len == 0) {
                 TyValue items = ty_list();
-                for (size_t i = 0; i < base.as.dict.len; i++) {
+                for (size_t i = 0; i < base.as.dict->len; i++) {
                     TyValue pair = ty_list();
-                    if (ty_list_append(&pair, ty_string_value(ty_string_copy(base.as.dict.items[i].key.data, base.as.dict.items[i].key.len))) != 0 ||
-                        ty_list_append(&pair, ty_value_clone(base.as.dict.items[i].value)) != 0 ||
+                    if (ty_list_append(&pair, ty_string_value(ty_string_copy(base.as.dict->items[i].key.data, base.as.dict->items[i].key.len))) != 0 ||
+                        ty_list_append(&pair, ty_value_clone(base.as.dict->items[i].value)) != 0 ||
                         ty_list_append(&items, pair) != 0) {
                         ty_value_free(&pair);
                         ty_value_free(&items);
@@ -3971,10 +5715,6 @@ int ty_eval_expr(const TyExpr *expr, TyFrame *frame, TyValue *out) {
                 size_t next_offset = base.as.file.offset;
                 int rc = read_file_text_at(&base.as.file, max_len, has_max, out, &next_offset);
                 if (rc == 0) {
-                    if (ty_value_detach(&base) != 0) {
-                        ty_value_free(out);
-                        return -1;
-                    }
                     base.as.file.offset = next_offset;
                     char base_name[256];
                     if (expr_var_name_copy(expr->left, base_name, sizeof(base_name))) {
@@ -3985,7 +5725,7 @@ int ty_eval_expr(const TyExpr *expr, TyFrame *frame, TyValue *out) {
                         }
                     }
                 }
-                if (rc != 0) pending_compiler_file_failure("read-failed", &base.as.file.path);
+                if (rc != 0) pending_compiler_file_failure(frame ? frame->context : NULL, "read-failed", &base.as.file.path);
                 ty_value_free(&base);
                 return rc;
             }
@@ -3999,7 +5739,7 @@ int ty_eval_expr(const TyExpr *expr, TyFrame *frame, TyValue *out) {
                 ty_value_free(&text);
                 int rc = text_value.data ? write_file_text(base.as.file.path, base.as.file.mode, text_value) : -1;
                 ty_string_free(&text_value);
-                if (rc != 0) pending_compiler_file_failure("write-failed", &base.as.file.path);
+                if (rc != 0) pending_compiler_file_failure(frame ? frame->context : NULL, "write-failed", &base.as.file.path);
                 ty_value_free(&base);
                 if (rc != 0) return -1;
                 *out = ty_none();
@@ -4028,11 +5768,6 @@ int ty_eval_expr(const TyExpr *expr, TyFrame *frame, TyValue *out) {
                         return -1;
                     }
                 }
-                if (ty_value_detach(&base) != 0) {
-                    ty_value_free(&offset);
-                    ty_value_free(&whence);
-                    return -1;
-                }
                 if (whence.as.i == 0) base.as.file.offset = offset.as.i < 0 ? 0 : (size_t)offset.as.i;
                 else if (whence.as.i == 1) base.as.file.offset = offset.as.i < 0 && (size_t)(-offset.as.i) > base.as.file.offset ? 0 : base.as.file.offset + (size_t)offset.as.i;
                 char base_name[256];
@@ -4053,7 +5788,7 @@ int ty_eval_expr(const TyExpr *expr, TyFrame *frame, TyValue *out) {
             if (base.kind == TY_VALUE_OBJECT && base.as.object) {
                 char method_name[512];
                 snprintf(method_name, sizeof(method_name), "%s.%s", base.as.object->class_name.data ? base.as.object->class_name.data : "", expr->text.data ? expr->text.data : "");
-                if (!g_exec_tokens || !g_exec_program || !g_exec_statements || !ty_program_find_function(g_exec_program, method_name)) {
+                if (!context || !context->tokens || !context->program || !context->statements || !ty_program_find_function(context->program, method_name)) {
                     ty_value_free(&base);
                     return -1;
                 }
@@ -4082,7 +5817,7 @@ int ty_eval_expr(const TyExpr *expr, TyFrame *frame, TyValue *out) {
                     }
                     supplied[i + 1] = true;
                 }
-                int rc = execute_function_with_bound_args(g_exec_tokens, g_exec_program, g_exec_statements, method_name, args, supplied, argc, out);
+                int rc = execute_function_with_bound_args(context, method_name, args, supplied, argc, out);
                 free_call_arguments(args, owned, argc);
                 free(args);
                 free(supplied);
@@ -4119,24 +5854,44 @@ static TyExecResult exec_signal(TyExecSignal signal, TyValue value) {
     return result;
 }
 
-static void pending_raise_set(TyValue value) {
-    if (g_has_pending_raise) ty_value_free(&g_pending_raise);
-    g_pending_raise = value;
-    g_has_pending_raise = true;
+static void pending_raise_set(TyEvalContext *context, TyValue value) {
+    if (!context) {
+        if (g_has_last_raise) ty_value_free(&g_last_raise);
+        g_last_raise = value;
+        g_has_last_raise = true;
+        return;
+    }
+    if (context->has_pending_raise) ty_value_free(&context->pending_raise);
+    context->pending_raise = value;
+    context->has_pending_raise = true;
 }
 
-static bool pending_raise_take(TyValue *out) {
-    if (!g_has_pending_raise || !out) return false;
-    *out = g_pending_raise;
-    g_pending_raise = ty_none();
-    g_has_pending_raise = false;
+static bool pending_raise_take(TyEvalContext *context, TyValue *out) {
+    if (!context || !context->has_pending_raise || !out) return false;
+    *out = context->pending_raise;
+    context->pending_raise = ty_none();
+    context->has_pending_raise = false;
     return true;
+}
+
+static void publish_context_raise(TyEvalContext *context) {
+    TyValue raised = ty_none();
+    if (pending_raise_take(context, &raised)) pending_raise_set(NULL, raised);
+}
+
+static void clear_last_raise(void) {
+    if (g_has_last_raise) ty_value_free(&g_last_raise);
+    g_last_raise = ty_none();
+    g_has_last_raise = false;
 }
 
 bool ty_take_pending_raise_text(char *out, size_t cap) {
     if (!out || cap == 0) return false;
     TyValue raised = ty_none();
-    if (!pending_raise_take(&raised)) return false;
+    if (!g_has_last_raise) return false;
+    raised = g_last_raise;
+    g_last_raise = ty_none();
+    g_has_last_raise = false;
     TyString text = value_to_string(&raised);
     ty_value_free(&raised);
     if (!text.data) {
@@ -4151,6 +5906,11 @@ bool ty_take_pending_raise_text(char *out, size_t cap) {
 }
 
 static int eval_token_expr(const TyTokenList *tokens, size_t start, size_t end, TyFrame *frame, TyValue *out) {
+    if (frame && frame->context && frame->context->statements) {
+        const TyExpr *cached = NULL;
+        if (ty_statement_expression_cached(tokens, frame->context->statements, start, end, &cached) != 0) return -1;
+        return ty_eval_expr(cached, frame, out);
+    }
     TyExpr *expr = NULL;
     if (ty_parse_expression_tokens(tokens, start, end, &expr) != 0) return -1;
     int rc = ty_eval_expr(expr, frame, out);
@@ -4168,6 +5928,13 @@ static int assign_simple_name(const TyTokenList *tokens, const TyStmt *stmt, TyF
     }
     size_t eq = ty_tokens_assignment_eq(tokens, stmt->token_start, stmt->token_end);
     if (eq >= stmt->token_end) return -1;
+    bool augmented_floor = tokens->items[eq].kind == TY_TOKEN_FLOOREQ;
+    bool augmented_pow = tokens->items[eq].kind == TY_TOKEN_POWEQ;
+    bool augmented_union = tokens->items[eq].kind == TY_TOKEN_PIPEEQ;
+    bool augmented_amp = tokens->items[eq].kind == TY_TOKEN_AMPEQ;
+    bool augmented_caret = tokens->items[eq].kind == TY_TOKEN_CARETEQ;
+    bool augmented_lshift = tokens->items[eq].kind == TY_TOKEN_LSHIFTEQ;
+    bool augmented_rshift = tokens->items[eq].kind == TY_TOKEN_RSHIFTEQ;
     bool augmented_add = tokens->items[eq].kind == TY_TOKEN_PLUSEQ ||
                          (eq > stmt->token_start && tokens->items[eq - 1].kind == TY_TOKEN_PLUS);
     bool augmented_sub = eq > stmt->token_start && tokens->items[eq - 1].kind == TY_TOKEN_MINUS;
@@ -4196,8 +5963,8 @@ static int assign_simple_name(const TyTokenList *tokens, const TyStmt *stmt, TyF
         if (old && old->kind == TY_VALUE_STRING) {
             TyValue rhs = ty_none();
             if (eval_token_expr(tokens, eq + 3, stmt->token_end, frame, &rhs) != 0) {
-                if (!g_has_pending_raise) {
-                    pending_raise_set(ty_string_value(ty_string_from_cstr("string builder RHS evaluation failed")));
+                if (!frame->context || !frame->context->has_pending_raise) {
+                    pending_raise_set(frame->context, ty_string_value(ty_string_from_cstr("string builder RHS evaluation failed")));
                 }
                 return -1;
             }
@@ -4205,26 +5972,31 @@ static int assign_simple_name(const TyTokenList *tokens, const TyStmt *stmt, TyF
             ty_value_free(&rhs);
             if (!rhs_text.data) {
                 ty_string_free(&rhs_text);
-                pending_raise_set(ty_string_value(ty_string_from_cstr("string builder RHS conversion failed")));
+                pending_raise_set(frame->context, ty_string_value(ty_string_from_cstr("string builder RHS conversion failed")));
                 return -1;
             }
-            if (rhs_text.len > SIZE_MAX - old->as.s.len - 1u) {
+            if (rhs_text.len > SIZE_MAX - old->as.s->len - 1u) {
                 ty_string_free(&rhs_text);
-                pending_raise_set(ty_string_value(ty_string_from_cstr("string builder size overflow")));
+                pending_raise_set(frame->context, ty_string_value(ty_string_from_cstr("string builder size overflow")));
                 return -1;
             }
-            size_t grown_len = old->as.s.len + rhs_text.len + 1u;
-            char *grown = (char *)realloc(old->as.s.data, grown_len);
+            if (ty_value_make_unique(old) != 0) {
+                ty_string_free(&rhs_text);
+                pending_raise_set(frame->context, ty_string_value(ty_string_from_cstr("string builder detach failed")));
+                return -1;
+            }
+            size_t grown_len = old->as.s->len + rhs_text.len + 1u;
+            char *grown = (char *)realloc(old->as.s->data, grown_len);
             if (!grown) {
                 ty_string_free(&rhs_text);
-                pending_raise_set(ty_string_value(ty_string_from_cstr("string builder allocation failed")));
+                pending_raise_set(frame->context, ty_string_value(ty_string_from_cstr("string builder allocation failed")));
                 return -1;
             }
-            ty_runtime_stats_note_string_growth(old->as.s.len);
-            old->as.s.data = grown;
-            memcpy(old->as.s.data + old->as.s.len, rhs_text.data, rhs_text.len);
-            old->as.s.len += rhs_text.len;
-            old->as.s.data[old->as.s.len] = '\0';
+            ty_runtime_stats_note_string_growth(old->as.s->len);
+            old->as.s->data = grown;
+            memcpy(old->as.s->data + old->as.s->len, rhs_text.data, rhs_text.len);
+            old->as.s->len += rhs_text.len;
+            old->as.s->data[old->as.s->len] = '\0';
             ty_string_free(&rhs_text);
             return 0;
         }
@@ -4233,8 +6005,18 @@ static int assign_simple_name(const TyTokenList *tokens, const TyStmt *stmt, TyF
     size_t rhs_start = eq + 1;
     if ((augmented_add || augmented_sub) && tokens->items[eq].kind == TY_TOKEN_EQ) rhs_start = eq + 1;
     if (eval_token_expr(tokens, rhs_start, stmt->token_end, frame, &value) != 0) {
-        if (!g_has_pending_raise) {
-            pending_raise_set(ty_string_value(ty_string_from_cstr("assignment RHS evaluation failed")));
+        if (!frame->context || !frame->context->has_pending_raise) {
+            char diagnostic[256];
+            char rhs_preview[128];
+            size_t preview_len = 0;
+            for (size_t preview = rhs_start; preview < stmt->token_end && preview_len + tokens->items[preview].len + 2 < sizeof(rhs_preview); preview++) {
+                if (preview_len > 0) rhs_preview[preview_len++] = ' ';
+                memcpy(rhs_preview + preview_len, tokens->items[preview].lexeme, tokens->items[preview].len);
+                preview_len += tokens->items[preview].len;
+            }
+            rhs_preview[preview_len] = '\0';
+            snprintf(diagnostic, sizeof(diagnostic), "assignment RHS evaluation failed at line %zu (rhs token %zu: %.100s)", stmt->line, rhs_start, rhs_preview);
+            pending_raise_set(frame->context, ty_string_value(ty_string_from_cstr(diagnostic)));
         }
         return -1;
     }
@@ -4288,11 +6070,11 @@ static int assign_simple_name(const TyTokenList *tokens, const TyStmt *stmt, TyF
             i++;
             if (i < lhs_end && tokens->items[i].kind == TY_TOKEN_COMMA) i++;
         }
-        if (starred < 0 && value.as.list.len != name_count) {
+        if (starred < 0 && value.as.list->len != name_count) {
             ty_value_free(&value);
             return -1;
         }
-        if (starred >= 0 && value.as.list.len + 1 < name_count) {
+        if (starred >= 0 && value.as.list->len + 1 < name_count) {
             ty_value_free(&value);
             return -1;
         }
@@ -4300,10 +6082,10 @@ static int assign_simple_name(const TyTokenList *tokens, const TyStmt *stmt, TyF
         for (size_t n = 0; n < name_count; n++) {
             if ((long)n == starred) {
                 size_t tail_count = name_count - n - 1;
-                size_t star_count = value.as.list.len - src - tail_count;
+                size_t star_count = value.as.list->len - src - tail_count;
                 TyValue rest = ty_list();
                 for (size_t j = 0; j < star_count; j++) {
-                    if (ty_list_append(&rest, ty_value_clone(&value.as.list.items[src + j])) != 0) {
+                    if (ty_list_append(&rest, ty_value_clone(&value.as.list->items[src + j])) != 0) {
                         ty_value_free(&rest);
                         ty_value_free(&value);
                         return -1;
@@ -4315,7 +6097,7 @@ static int assign_simple_name(const TyTokenList *tokens, const TyStmt *stmt, TyF
                     return -1;
                 }
             } else {
-                if (src >= value.as.list.len || ty_frame_set_local(frame, names[n], ty_value_clone(&value.as.list.items[src])) != 0) {
+                if (src >= value.as.list->len || ty_frame_set_local(frame, names[n], ty_value_clone(&value.as.list->items[src])) != 0) {
                     ty_value_free(&value);
                     return -1;
                 }
@@ -4377,11 +6159,16 @@ static int assign_simple_name(const TyTokenList *tokens, const TyStmt *stmt, TyF
             return 0;
         }
         if (base->kind == TY_VALUE_LIST && key.kind == TY_VALUE_INT &&
-            normalize_index(key.as.i, base->as.list.len) >= 0 &&
-            (size_t)normalize_index(key.as.i, base->as.list.len) < base->as.list.len) {
-            int64_t list_idx = normalize_index(key.as.i, base->as.list.len);
+            normalize_index(key.as.i, base->as.list->len) >= 0 &&
+            (size_t)normalize_index(key.as.i, base->as.list->len) < base->as.list->len) {
+            if (ty_value_make_unique(base) != 0) {
+                ty_value_free(&key);
+                ty_value_free(&value);
+                return -1;
+            }
+            int64_t list_idx = normalize_index(key.as.i, base->as.list->len);
             if (augmented_add || augmented_sub) {
-                TyValue *old = &base->as.list.items[list_idx];
+                TyValue *old = &base->as.list->items[list_idx];
                 if (old->kind != TY_VALUE_INT || value.kind != TY_VALUE_INT) {
                     ty_value_free(&key);
                     ty_value_free(&value);
@@ -4389,14 +6176,105 @@ static int assign_simple_name(const TyTokenList *tokens, const TyStmt *stmt, TyF
                 }
                 value.as.i = augmented_add ? old->as.i + value.as.i : old->as.i - value.as.i;
             }
-            ty_value_free(&base->as.list.items[list_idx]);
-            base->as.list.items[list_idx] = value;
+            ty_value_free(&base->as.list->items[list_idx]);
+            base->as.list->items[list_idx] = value;
+            ty_value_free(&key);
+            return 0;
+        }
+        /* The bootstrap compiler historically used range(n) as a compact
+         * zero-filled mutable work array.  Keep that internal compatibility
+         * while exposing range's descriptor/attribute surface: the first
+         * indexed write materialises the range into an ordinary list, after
+         * which the normal list assignment path above owns the mutation. */
+        if (base->kind == TY_VALUE_RANGE && key.kind == TY_VALUE_INT) {
+            int64_t range_len = 0;
+            if (!range_value_length(base, &range_len) || range_len < 0) {
+                ty_value_free(&key);
+                ty_value_free(&value);
+                return -1;
+            }
+            TyValue materialized = ty_list();
+            for (int64_t range_idx = 0; range_idx < range_len; range_idx++) {
+                TyValue item = ty_none();
+                if (!range_value_at(base, range_idx, &item) || ty_list_append(&materialized, item) != 0) {
+                    ty_value_free(&item);
+                    ty_value_free(&materialized);
+                    ty_value_free(&key);
+                    ty_value_free(&value);
+                    return -1;
+                }
+            }
+            ty_value_free(base);
+            *base = materialized;
+            int64_t list_idx = normalize_index(key.as.i, base->as.list->len);
+            if (list_idx < 0 || (size_t)list_idx >= base->as.list->len) {
+                ty_value_free(&key);
+                ty_value_free(&value);
+                return -1;
+            }
+            ty_value_free(&base->as.list->items[list_idx]);
+            base->as.list->items[list_idx] = value;
             ty_value_free(&key);
             return 0;
         }
         ty_value_free(&key);
         ty_value_free(&value);
         return -1;
+    }
+    if (augmented_floor) {
+        TyValue *old = ty_frame_lookup(frame, buf);
+        if (!old || !value_is_number(old) || !value_is_number(&value) || value_as_double(&value) == 0.0) { ty_value_free(&value); return -1; }
+        double q = floor(value_as_double(old) / value_as_double(&value));
+        bool result_float = old->kind == TY_VALUE_FLOAT || value.kind == TY_VALUE_FLOAT;
+        ty_value_free(&value);
+        value = result_float ? ty_float(q) : ty_int((int64_t)q);
+    }
+    if (augmented_pow) {
+        TyValue *old = ty_frame_lookup(frame, buf);
+        if (!old || !value_is_number(old) || !value_is_number(&value)) { ty_value_free(&value); return -1; }
+        double result = pow(value_as_double(old), value_as_double(&value));
+        bool result_float = old->kind == TY_VALUE_FLOAT || value.kind == TY_VALUE_FLOAT;
+        ty_value_free(&value);
+        value = result_float ? ty_float(result) : ty_int((int64_t)result);
+    }
+    if (augmented_union) {
+        TyValue *old = ty_frame_lookup(frame, buf);
+        if (old && old->kind == TY_VALUE_INT && value.kind == TY_VALUE_INT) {
+            value.as.i = old->as.i | value.as.i;
+        } else {
+        if (!old || old->kind != TY_VALUE_DICT || value.kind != TY_VALUE_DICT) {
+            ty_value_free(&value);
+            return -1;
+        }
+        TyValue merged = ty_dict();
+        for (size_t pass = 0; pass < 2; pass++) {
+            TyValue *source = pass == 0 ? old : &value;
+            for (size_t i = 0; i < source->as.dict->len; i++) {
+                TyDictEntry *entry = &source->as.dict->items[i];
+                if (ty_dict_set(&merged, entry->key.data, ty_value_clone(entry->value)) != 0) {
+                    ty_value_free(&merged); ty_value_free(&value); return -1;
+                }
+            }
+        }
+        ty_value_free(&value);
+        value = merged;
+        }
+    }
+    if (augmented_amp || augmented_caret || augmented_lshift || augmented_rshift) {
+        TyValue *old = ty_frame_lookup(frame, buf);
+        if (!old || old->kind != TY_VALUE_INT || value.kind != TY_VALUE_INT) {
+            ty_value_free(&value);
+            return -1;
+        }
+        int64_t shift = value.as.i;
+        if ((augmented_lshift || augmented_rshift) && (shift < 0 || shift >= 63)) {
+            ty_value_free(&value);
+            return -1;
+        }
+        if (augmented_amp) value.as.i = old->as.i & value.as.i;
+        else if (augmented_caret) value.as.i = old->as.i ^ value.as.i;
+        else if (augmented_lshift) value.as.i = old->as.i << shift;
+        else value.as.i = old->as.i >> shift;
     }
     if (augmented_add || augmented_sub) {
         TyValue *old = ty_frame_lookup(frame, buf);
@@ -4406,12 +6284,9 @@ static int assign_simple_name(const TyTokenList *tokens, const TyStmt *stmt, TyF
         }
         value.as.i = augmented_add ? old->as.i + value.as.i : old->as.i - value.as.i;
     }
-    if (value.kind == TY_VALUE_AST_RECORD && value.borrowed) {
-        return ty_frame_set_local_borrowed(frame, buf, &value);
-    }
     int bind_rc = ty_frame_set_local(frame, buf, value);
     if (bind_rc != 0) {
-        pending_raise_set(ty_string_value(ty_string_from_cstr("assignment environment bind failed")));
+        pending_raise_set(frame->context, ty_string_value(ty_string_from_cstr("assignment environment bind failed")));
     }
     return bind_rc;
 }
@@ -4452,11 +6327,11 @@ static TyExecResult execute_if_chain(const TyTokenList *tokens, const TyProgram 
             run = true;
         } else {
             size_t cond_start = stmt->token_start + 1;
-            size_t cond_end = ty_tokens_header_colon(tokens, cond_start, stmt->token_end);
+            size_t cond_end = stmt->header_colon;
             TyValue cond = ty_none();
             if (eval_token_expr(tokens, cond_start, cond_end, frame, &cond) != 0) {
                 TyValue raised = ty_none();
-                if (pending_raise_take(&raised)) return exec_signal(TY_EXEC_RAISE, raised);
+                if (pending_raise_take(frame->context, &raised)) return exec_signal(TY_EXEC_RAISE, raised);
                 char diagnostic[128];
                 snprintf(diagnostic, sizeof(diagnostic), "condition eval failed at line %zu", stmt->line);
                 return exec_signal(TY_EXEC_RAISE, ty_string_value(ty_string_from_cstr(diagnostic)));
@@ -4538,13 +6413,17 @@ static TyExecResult execute_try_chain(const TyTokenList *tokens, const TyProgram
 
 static TyExecResult execute_while_stmt(const TyTokenList *tokens, const TyProgram *program, const TyStmtList *statements, const TyStmt *stmt, TyFrame *frame) {
     size_t cond_start = stmt->token_start + 1;
-    size_t cond_end = ty_tokens_header_colon(tokens, cond_start, stmt->token_end);
+    size_t cond_end = stmt->header_colon;
     size_t guard = 0;
-    while (guard++ < 2000000) {
+    /* Large self-hosting compiler generations legitimately execute many more
+       interpreter-level loop iterations than ordinary programs.  Keep a
+       finite runaway guard, but leave enough headroom for the compiler's
+       fixed-point planning passes. */
+    while (guard++ < 20000000) {
         TyValue cond = ty_none();
         if (eval_token_expr(tokens, cond_start, cond_end, frame, &cond) != 0) {
             TyValue raised = ty_none();
-            if (pending_raise_take(&raised)) return exec_signal(TY_EXEC_RAISE, raised);
+            if (pending_raise_take(frame->context, &raised)) return exec_signal(TY_EXEC_RAISE, raised);
             char diagnostic[128];
             snprintf(diagnostic, sizeof(diagnostic), "while eval failed at line %zu", stmt->line);
             return exec_signal(TY_EXEC_RAISE, ty_string_value(ty_string_from_cstr(diagnostic)));
@@ -4592,28 +6471,49 @@ static TyExecResult execute_for_stmt(const TyTokenList *tokens, const TyProgram 
     }
     if (loop_name_count == 0) return exec_signal(TY_EXEC_RAISE, ty_string_value(ty_string_from_cstr("for missing variable")));
     size_t expr_start = in_pos + 1;
-    size_t expr_end = ty_tokens_header_colon(tokens, expr_start, stmt->token_end);
+    size_t expr_end = stmt->header_colon;
     TyValue iterable = ty_none();
     if (eval_token_expr(tokens, expr_start, expr_end, frame, &iterable) != 0) {
         TyValue raised = ty_none();
-        if (pending_raise_take(&raised)) return exec_signal(TY_EXEC_RAISE, raised);
+        if (pending_raise_take(frame->context, &raised)) return exec_signal(TY_EXEC_RAISE, raised);
         return exec_signal(TY_EXEC_RAISE, ty_string_value(ty_string_from_cstr("for iterable eval failed")));
     }
 
+    /* Materialise a range only at the bootstrap evaluator boundary.  This
+     * keeps the existing list iteration/ownership machinery unchanged while
+     * preserving the range descriptor and its attributes for user code. */
+    if (range_value_is(&iterable)) {
+        int64_t length = 0;
+        if (!range_value_length(&iterable, &length) || length < 0) {
+            ty_value_free(&iterable);
+            return exec_signal(TY_EXEC_RAISE, ty_string_value(ty_string_from_cstr("range iteration failed")));
+        }
+        TyValue expanded = ty_list();
+        for (int64_t i = 0; i < length; i++) {
+            TyValue item = ty_none();
+            if (!range_value_at(&iterable, i, &item) || ty_list_append(&expanded, item) != 0) {
+                ty_value_free(&item); ty_value_free(&expanded); ty_value_free(&iterable);
+                return exec_signal(TY_EXEC_RAISE, ty_string_value(ty_string_from_cstr("range iteration failed")));
+            }
+        }
+        ty_value_free(&iterable);
+        iterable = expanded;
+    }
+
     if (iterable.kind == TY_VALUE_LIST) {
-        for (size_t i = 0; i < iterable.as.list.len; i++) {
+        for (size_t i = 0; i < iterable.as.list->len; i++) {
             if (loop_name_count == 1) {
-                if (frame_set_iteration_value(frame, loop_names[0], &iterable.as.list.items[i], iterable.borrowed) != 0) {
+                if (frame_set_iteration_value(frame, loop_names[0], &iterable.as.list->items[i]) != 0) {
                     ty_value_free(&iterable);
                     return exec_signal(TY_EXEC_RAISE, ty_string_value(ty_string_from_cstr("for bind failed")));
                 }
             } else {
-                if (iterable.as.list.items[i].kind != TY_VALUE_LIST || iterable.as.list.items[i].as.list.len < loop_name_count) {
+                if (iterable.as.list->items[i].kind != TY_VALUE_LIST || iterable.as.list->items[i].as.list->len < loop_name_count) {
                     ty_value_free(&iterable);
                     return exec_signal(TY_EXEC_RAISE, ty_string_value(ty_string_from_cstr("for unpack failed")));
                 }
                 for (size_t b = 0; b < loop_name_count; b++) {
-                    if (frame_set_iteration_value(frame, loop_names[b], &iterable.as.list.items[i].as.list.items[b], iterable.borrowed) != 0) {
+                    if (frame_set_iteration_value(frame, loop_names[b], &iterable.as.list->items[i].as.list->items[b]) != 0) {
                         ty_value_free(&iterable);
                         return exec_signal(TY_EXEC_RAISE, ty_string_value(ty_string_from_cstr("for bind failed")));
                     }
@@ -4632,8 +6532,8 @@ static TyExecResult execute_for_stmt(const TyTokenList *tokens, const TyProgram 
             if (result.signal == TY_EXEC_CONTINUE) ty_value_free(&result.value);
         }
     } else if (iterable.kind == TY_VALUE_STRING) {
-        for (size_t i = 0; i < iterable.as.s.len; i++) {
-            if (loop_name_count != 1 || ty_frame_set_local(frame, loop_names[0], ty_string_value(ty_string_copy(iterable.as.s.data + i, 1))) != 0) {
+        for (size_t i = 0; i < iterable.as.s->len; i++) {
+            if (loop_name_count != 1 || ty_frame_set_local(frame, loop_names[0], ty_string_value(ty_string_copy(iterable.as.s->data + i, 1))) != 0) {
                 ty_value_free(&iterable);
                 return exec_signal(TY_EXEC_RAISE, ty_string_value(ty_string_from_cstr("for bind failed")));
             }
@@ -4654,8 +6554,8 @@ static TyExecResult execute_for_stmt(const TyTokenList *tokens, const TyProgram 
             ty_value_free(&iterable);
             return exec_signal(TY_EXEC_RAISE, ty_string_value(ty_string_from_cstr("for dict unpack unsupported")));
         }
-        for (size_t i = 0; i < iterable.as.dict.len; i++) {
-            if (ty_frame_set_local(frame, loop_names[0], ty_string_value(ty_string_copy(iterable.as.dict.items[i].key.data, iterable.as.dict.items[i].key.len))) != 0) {
+        for (size_t i = 0; i < iterable.as.dict->len; i++) {
+            if (ty_frame_set_local(frame, loop_names[0], ty_string_value(ty_string_copy(iterable.as.dict->items[i].key.data, iterable.as.dict->items[i].key.len))) != 0) {
                 ty_value_free(&iterable);
                 return exec_signal(TY_EXEC_RAISE, ty_string_value(ty_string_from_cstr("for bind failed")));
             }
@@ -4815,19 +6715,28 @@ static TyExecResult execute_file_into_frame(const char *path, TyFrame *frame) {
         top.items[top.len++] = statements.items[i];
         top.cap = top.len;
     }
-    const TyTokenList *old_tokens = g_exec_tokens;
-    const TyProgram *old_program = g_exec_program;
-    const TyStmtList *old_statements = g_exec_statements;
-    const char *old_path = g_exec_source_path;
-    g_exec_tokens = &tokens;
-    g_exec_program = &program;
-    g_exec_statements = &statements;
-    g_exec_source_path = path;
+    TyEvalContext *context = frame ? frame->context : NULL;
+    if (!context) {
+        ty_stmt_list_free(&top);
+        ty_stmt_list_free(&statements);
+        ty_program_free(&program);
+        ty_token_list_free(&tokens);
+        ty_source_free(&source);
+        return exec_signal(TY_EXEC_RAISE, ty_string_value(ty_string_from_cstr("import evaluation context missing")));
+    }
+    const TyTokenList *old_tokens = context->tokens;
+    const TyProgram *old_program = context->program;
+    TyStmtList *old_statements = context->statements;
+    const char *old_path = context->source_path;
+    context->tokens = &tokens;
+    context->program = &program;
+    context->statements = &statements;
+    context->source_path = path;
     TyExecResult result = top.len == 0 ? exec_ok() : execute_range(&tokens, &program, &top, 0, top.len, frame);
-    g_exec_tokens = old_tokens;
-    g_exec_program = old_program;
-    g_exec_statements = old_statements;
-    g_exec_source_path = old_path;
+    context->tokens = old_tokens;
+    context->program = old_program;
+    context->statements = old_statements;
+    context->source_path = old_path;
     ty_stmt_list_free(&top);
     ty_stmt_list_free(&statements);
     ty_program_free(&program);
@@ -4851,7 +6760,7 @@ static bool execute_metadata_stmt(const TyTokenList *tokens, const TyStmt *stmt,
         token_text_is(&tokens->items[stmt->token_start + 3], "std")) {
         return true;
     }
-    if ((token_text_is(first, "import") || token_text_is(first, "from")) && g_exec_source_path && frame) {
+    if ((token_text_is(first, "import") || token_text_is(first, "from")) && frame && frame->context && frame->context->source_path) {
         size_t module_start = stmt->token_start + 1;
         size_t module_end = stmt->token_end;
         if (token_text_is(first, "from")) {
@@ -4861,13 +6770,13 @@ static bool execute_metadata_stmt(const TyTokenList *tokens, const TyStmt *stmt,
         char module_name[512];
         char module_path[2048];
         if (token_module_name(tokens, module_start, module_end, module_name, sizeof(module_name)) == 0 &&
-            module_path_from_name(g_exec_source_path, module_name, module_path, sizeof(module_path)) == 0) {
+            module_path_from_name(frame->context->source_path, module_name, module_path, sizeof(module_path)) == 0) {
             TyExecResult result = execute_file_into_frame(module_path, frame);
             if (result.signal == TY_EXEC_OK) {
                 ty_value_free(&result.value);
                 return true;
             }
-            pending_raise_set(result.value);
+            pending_raise_set(frame->context, result.value);
             return true;
         }
     }
@@ -4877,28 +6786,165 @@ static bool execute_metadata_stmt(const TyTokenList *tokens, const TyStmt *stmt,
 static TyExecResult execute_range(const TyTokenList *tokens, const TyProgram *program, const TyStmtList *statements, size_t start, size_t end, TyFrame *frame) {
     size_t base_depth = start < end ? statements->items[start].depth : 0;
     for (size_t i = start; i < end; i++) {
-        const TyStmt *stmt = &statements->items[i];
+        const TyStmt *source_stmt = &statements->items[i];
+        TyStmt guarded_stmt = *source_stmt;
+        const TyStmt *stmt = &guarded_stmt;
         if (stmt->depth > base_depth) continue;
         if (execute_metadata_stmt(tokens, stmt, frame)) {
             TyValue raised = ty_none();
-            if (pending_raise_take(&raised)) return exec_signal(TY_EXEC_RAISE, raised);
+            if (pending_raise_take(frame->context, &raised)) return exec_signal(TY_EXEC_RAISE, raised);
             continue;
+        }
+        if (stmt->kind != TY_STMT_IF && stmt->kind != TY_STMT_ELIF && stmt->kind != TY_STMT_ELSE &&
+            stmt->kind != TY_STMT_WHILE && stmt->kind != TY_STMT_FOR && stmt->kind != TY_STMT_WITH &&
+            stmt->kind != TY_STMT_TRY && stmt->kind != TY_STMT_EXCEPT && stmt->kind != TY_STMT_FINALLY) {
+            size_t guard_pos = native_find_top_kind(tokens, stmt->token_start + 1, stmt->token_end, TY_TOKEN_KW_IF);
+            size_t unless_pos = native_find_top_kind(tokens, stmt->token_start + 1, stmt->token_end, TY_TOKEN_KW_UNLESS);
+            if (unless_pos < guard_pos) guard_pos = unless_pos;
+            if (guard_pos < stmt->token_end) {
+                TyValue condition = ty_none();
+                if (eval_token_expr(tokens, guard_pos + 1, stmt->token_end, frame, &condition) != 0) {
+                    TyValue raised = ty_none();
+                    if (pending_raise_take(frame->context, &raised)) return exec_signal(TY_EXEC_RAISE, raised);
+                    return exec_signal(TY_EXEC_RAISE, ty_string_value(ty_string_from_cstr("statement guard evaluation failed")));
+                }
+                bool run_guarded = ty_value_truthy(&condition);
+                ty_value_free(&condition);
+                if (tokens->items[guard_pos].kind == TY_TOKEN_KW_UNLESS) run_guarded = !run_guarded;
+                if (!run_guarded) continue;
+                guarded_stmt.token_end = guard_pos;
+            }
         }
         char error_buf[128];
         switch (stmt->kind) {
             case TY_STMT_ASSIGN:
+                {
+                    size_t eq = ty_tokens_assignment_eq(tokens, stmt->token_start, stmt->token_end);
+                    TyExpr *lhs = NULL;
+                    if (eq < stmt->token_end && ty_parse_expression_tokens(tokens, stmt->token_start, eq, &lhs) == 0 && lhs && lhs->kind == TY_EXPR_SLICE && lhs->left && lhs->left->kind == TY_EXPR_VAR) {
+                        TyValue receiver = ty_none();
+                        TyValue start = ty_none();
+                        TyValue stop = ty_none();
+                        TyValue replacement = ty_none();
+                        if (ty_eval_expr(lhs->left, frame, &receiver) != 0 || (lhs->right && ty_eval_expr(lhs->right, frame, &start) != 0) || (lhs->children.len > 0 && ty_eval_expr(lhs->children.items[0], frame, &stop) != 0) || eval_token_expr(tokens, eq + 1, stmt->token_end, frame, &replacement) != 0 || receiver.kind != TY_VALUE_LIST || replacement.kind != TY_VALUE_LIST) {
+                            ty_expr_free(lhs); ty_value_free(&receiver); ty_value_free(&start); ty_value_free(&stop); ty_value_free(&replacement);
+                            return exec_signal(TY_EXEC_RAISE, ty_string_value(ty_string_from_cstr("slice assignment failed")));
+                        }
+                        if (!lhs->right) start = ty_none();
+                        if (lhs->children.len == 0) stop = ty_none();
+                        int64_t first = start.kind == TY_VALUE_NONE ? 0 : start.as.i;
+                        int64_t last = stop.kind == TY_VALUE_NONE ? (int64_t)receiver.as.list->len : stop.as.i;
+                        if (first < 0) first += (int64_t)receiver.as.list->len;
+                        if (last < 0) last += (int64_t)receiver.as.list->len;
+                        if (first < 0) first = 0;
+                        if (last < 0) last = 0;
+                        if (first > (int64_t)receiver.as.list->len) first = (int64_t)receiver.as.list->len;
+                        if (last > (int64_t)receiver.as.list->len) last = (int64_t)receiver.as.list->len;
+                        TyValue result = ty_list();
+                        for (size_t item = 0; item < (size_t)first; item++) ty_list_append(&result, ty_value_clone(&receiver.as.list->items[item]));
+                        for (size_t item = 0; item < replacement.as.list->len; item++) ty_list_append(&result, ty_value_clone(&replacement.as.list->items[item]));
+                        for (size_t item = (size_t)last; item < receiver.as.list->len; item++) ty_list_append(&result, ty_value_clone(&receiver.as.list->items[item]));
+                        int set_rc = ty_frame_set_local(frame, lhs->left->text.data, result);
+                        ty_expr_free(lhs); ty_value_free(&receiver); ty_value_free(&start); ty_value_free(&stop); ty_value_free(&replacement);
+                        if (set_rc != 0) return exec_signal(TY_EXEC_RAISE, ty_string_value(ty_string_from_cstr("slice assignment failed")));
+                        break;
+                    }
+                    ty_expr_free(lhs);
+                }
                 if (assign_simple_name(tokens, stmt, frame) != 0) {
                     TyValue raised = ty_none();
-                    if (pending_raise_take(&raised)) return exec_signal(TY_EXEC_RAISE, raised);
-                    snprintf(error_buf, sizeof(error_buf), "assign failed at line %zu", stmt->line);
+                    if (pending_raise_take(frame->context, &raised)) return exec_signal(TY_EXEC_RAISE, raised);
+                    snprintf(error_buf, sizeof(error_buf), "assign failed at line %zu name=%.*s", stmt->line,
+                             (int)(stmt->token_end > stmt->token_start ?
+                                   tokens->items[stmt->token_start].len : 0),
+                             stmt->token_end > stmt->token_start ?
+                                 tokens->items[stmt->token_start].lexeme : "");
                     return exec_signal(TY_EXEC_RAISE, ty_string_value(ty_string_from_cstr(error_buf)));
                 }
                 break;
             case TY_STMT_EXPR: {
                 TyValue ignored = ty_none();
+                if (stmt->token_start + 1 == stmt->token_end &&
+                    tokens->items[stmt->token_start].kind == TY_TOKEN_IDENTIFIER &&
+                    token_text_is(&tokens->items[stmt->token_start], "pass")) {
+                    break;
+                }
+                if (stmt->token_start < stmt->token_end && tokens->items[stmt->token_start].kind == TY_TOKEN_KW_DEL) {
+                    TyExpr *target = NULL;
+                    if (ty_parse_expression_tokens(tokens, stmt->token_start + 1, stmt->token_end, &target) != 0 || !target ||
+                        (target->kind != TY_EXPR_INDEX && target->kind != TY_EXPR_SLICE) || !target->left || target->left->kind != TY_EXPR_VAR) {
+                        ty_expr_free(target);
+                        return exec_signal(TY_EXEC_RAISE, ty_string_value(ty_string_from_cstr("delete requires a list item or slice target")));
+                    }
+                    TyValue values = ty_none();
+                    TyValue first = ty_none();
+                    TyValue stop_value = ty_none();
+                    if (ty_eval_expr(target->left, frame, &values) != 0 ||
+                        (target->right && ty_eval_expr(target->right, frame, &first) != 0) ||
+                        (target->kind == TY_EXPR_SLICE && target->children.len > 0 && ty_eval_expr(target->children.items[0], frame, &stop_value) != 0)) {
+                        ty_expr_free(target); ty_value_free(&values); ty_value_free(&first); ty_value_free(&stop_value);
+                        return exec_signal(TY_EXEC_RAISE, ty_string_value(ty_string_from_cstr("delete evaluation failed")));
+                    }
+                    if (target->kind == TY_EXPR_SLICE && !target->right) first = ty_none();
+                    if (target->kind == TY_EXPR_SLICE && target->children.len == 0) stop_value = ty_none();
+                    if (values.kind == TY_VALUE_DICT && target->kind == TY_EXPR_INDEX) {
+                        if (first.kind != TY_VALUE_STRING) {
+                            ty_expr_free(target); ty_value_free(&values); ty_value_free(&first); ty_value_free(&stop_value);
+                            return exec_signal(TY_EXEC_RAISE, ty_string_value(ty_string_from_cstr("KeyError: invalid dictionary key")));
+                        }
+                        TyValue result = ty_dict();
+                        bool found = false;
+                        for (size_t item = 0; item < values.as.dict->len; item++) {
+                            TyDictEntry *entry = &values.as.dict->items[item];
+                            if (entry->key.len == first.as.s->len && memcmp(entry->key.data, first.as.s->data, first.as.s->len) == 0) { found = true; continue; }
+                            if (ty_dict_set(&result, entry->key.data, ty_value_clone(entry->value)) != 0) { ty_value_free(&result); ty_expr_free(target); ty_value_free(&values); ty_value_free(&first); return exec_signal(TY_EXEC_RAISE, ty_string_value(ty_string_from_cstr("delete allocation failed"))); }
+                        }
+                        if (!found || ty_frame_set_local(frame, target->left->text.data, result) != 0) { ty_value_free(&result); ty_expr_free(target); ty_value_free(&values); ty_value_free(&first); return exec_signal(TY_EXEC_RAISE, ty_string_value(ty_string_from_cstr("KeyError: key not found"))); }
+                        ty_expr_free(target); ty_value_free(&values); ty_value_free(&first); ty_value_free(&stop_value); break;
+                    }
+                    if (values.kind != TY_VALUE_LIST || (target->kind == TY_EXPR_INDEX && first.kind != TY_VALUE_INT) ||
+                        (target->kind == TY_EXPR_SLICE && first.kind != TY_VALUE_INT && first.kind != TY_VALUE_NONE) ||
+                        (target->kind == TY_EXPR_SLICE && stop_value.kind != TY_VALUE_INT && stop_value.kind != TY_VALUE_NONE)) {
+                        ty_expr_free(target); ty_value_free(&values); ty_value_free(&first); ty_value_free(&stop_value);
+                        return exec_signal(TY_EXEC_RAISE, ty_string_value(ty_string_from_cstr("delete evaluation failed")));
+                    }
+                    int64_t start = first.kind == TY_VALUE_NONE ? 0 : first.as.i;
+                    int64_t stop = (int64_t)values.as.list->len;
+                    if (target->kind == TY_EXPR_INDEX) {
+                        if (start < 0) start += (int64_t)values.as.list->len;
+                        if (start < 0 || (size_t)start >= values.as.list->len) {
+                            ty_expr_free(target); ty_value_free(&values); ty_value_free(&first); ty_value_free(&stop_value);
+                            return exec_signal(TY_EXEC_RAISE, ty_string_value(ty_string_from_cstr("IndexError: list index out of range")));
+                        }
+                        stop = start + 1;
+                    } else {
+                        if (stop_value.kind == TY_VALUE_INT) stop = stop_value.as.i;
+                        if (start < 0) start += (int64_t)values.as.list->len;
+                        if (stop < 0) stop += (int64_t)values.as.list->len;
+                        if (start < 0) start = 0;
+                        if (stop < 0) stop = 0;
+                        if (start > (int64_t)values.as.list->len) start = (int64_t)values.as.list->len;
+                        if (stop > (int64_t)values.as.list->len) stop = (int64_t)values.as.list->len;
+                    }
+                    TyValue result = ty_list();
+                    for (size_t item = 0; item < values.as.list->len; item++) {
+                        if ((int64_t)item < start || (int64_t)item >= stop) {
+                            if (ty_list_append(&result, ty_value_clone(&values.as.list->items[item])) != 0) {
+                                ty_value_free(&result); ty_expr_free(target); ty_value_free(&values); ty_value_free(&first); ty_value_free(&stop_value);
+                                return exec_signal(TY_EXEC_RAISE, ty_string_value(ty_string_from_cstr("delete allocation failed")));
+                            }
+                        }
+                    }
+                    if (ty_frame_set_local(frame, target->left->text.data, result) != 0) {
+                        ty_value_free(&result); ty_expr_free(target); ty_value_free(&values); ty_value_free(&first); ty_value_free(&stop_value);
+                        return exec_signal(TY_EXEC_RAISE, ty_string_value(ty_string_from_cstr("delete assignment failed")));
+                    }
+                    ty_expr_free(target); ty_value_free(&values); ty_value_free(&first); ty_value_free(&stop_value);
+                    break;
+                }
                 if (eval_token_expr(tokens, stmt->token_start, stmt->token_end, frame, &ignored) != 0) {
                     TyValue raised = ty_none();
-                    if (pending_raise_take(&raised)) return exec_signal(TY_EXEC_RAISE, raised);
+                    if (pending_raise_take(frame->context, &raised)) return exec_signal(TY_EXEC_RAISE, raised);
                     snprintf(error_buf, sizeof(error_buf), "expr failed at line %zu", stmt->line);
                     return exec_signal(TY_EXEC_RAISE, ty_string_value(ty_string_from_cstr(error_buf)));
                 }
@@ -4909,7 +6955,7 @@ static TyExecResult execute_range(const TyTokenList *tokens, const TyProgram *pr
                 TyValue value = ty_none();
                 if (stmt->token_start + 1 < stmt->token_end && eval_token_expr(tokens, stmt->token_start + 1, stmt->token_end, frame, &value) != 0) {
                     TyValue raised = ty_none();
-                    if (pending_raise_take(&raised)) return exec_signal(TY_EXEC_RAISE, raised);
+                    if (pending_raise_take(frame->context, &raised)) return exec_signal(TY_EXEC_RAISE, raised);
                     snprintf(error_buf, sizeof(error_buf), "return eval failed at line %zu", stmt->line);
                     return exec_signal(TY_EXEC_RAISE, ty_string_value(ty_string_from_cstr(error_buf)));
                 }
@@ -4926,7 +6972,7 @@ static TyExecResult execute_range(const TyTokenList *tokens, const TyProgram *pr
                 TyValue value = ty_none();
                 if (stmt->token_start + 1 < stmt->token_end && eval_token_expr(tokens, stmt->token_start + 1, stmt->token_end, frame, &value) != 0) {
                     TyValue raised = ty_none();
-                    if (pending_raise_take(&raised)) return exec_signal(TY_EXEC_RAISE, raised);
+                    if (pending_raise_take(frame->context, &raised)) return exec_signal(TY_EXEC_RAISE, raised);
                     snprintf(error_buf, sizeof(error_buf), "yield eval failed at line %zu", stmt->line);
                     return exec_signal(TY_EXEC_RAISE, ty_string_value(ty_string_from_cstr(error_buf)));
                 }
@@ -5008,44 +7054,70 @@ static int find_function_stmt_range(const TyProgram *program, const TyStmtList *
     return *start <= *end && *end <= statements->len ? 0 : -1;
 }
 
-static int execute_function_with_bound_args(const TyTokenList *tokens, const TyProgram *program, const TyStmtList *statements, const char *name, TyValue *args, const bool *supplied, size_t argc, TyValue *out) {
-    if (!tokens || !program || !statements || !name || !out) {
-        pending_eval_failure("function-input", name, argc);
+static int execute_function_with_bound_args(TyEvalContext *context, const char *name, TyValue *args, const bool *supplied, size_t argc, TyValue *out) {
+    if (!context || !context->tokens || !context->program || !context->statements || !name || !out) {
+        pending_eval_failure(context, "function-input", name, argc);
         return -1;
     }
+    const TyTokenList *tokens = context->tokens;
+    const TyProgram *program = context->program;
+    TyStmtList *statements = context->statements;
     const TyFunction *fn = ty_program_find_function(program, name);
     if (!fn) {
-        pending_eval_failure("function-lookup", name, argc);
+        pending_eval_failure(context, "function-lookup", name, argc);
         return -1;
     }
     ty_runtime_stats_note_function_call();
     size_t start = 0;
     size_t end = 0;
     if (find_function_stmt_range(program, statements, fn, &start, &end) != 0) {
-        pending_eval_failure("function-statement-range", name, argc);
+        pending_eval_failure(context, "function-statement-range", name, argc);
         return -1;
     }
     TyEnv globals;
     TyFrame frame;
     ty_env_init(&globals);
     ty_frame_init(&frame, &globals);
+    frame.context = context;
     for (size_t i = 0; i < fn->param_count; i++) {
         char name_buf[256];
         if (fn->params[i].name.len + 1 > sizeof(name_buf)) {
             ty_frame_free(&frame);
             ty_env_free(&globals);
-            pending_eval_failure("function-parameter-name", name, i);
+            pending_eval_failure(context, "function-parameter-name", name, i);
             return -1;
         }
         memcpy(name_buf, fn->params[i].name.data, fn->params[i].name.len);
         name_buf[fn->params[i].name.len] = '\0';
+        if (fn->params[i].vararg) {
+            TyValue collected = ty_list();
+            for (size_t j = i; j < argc; j++) {
+                if (ty_list_append(&collected, ty_value_clone(&args[j])) != 0) {
+                    ty_value_free(&collected);
+                    ty_frame_free(&frame);
+                    ty_env_free(&globals);
+                    pending_eval_failure(context, "function-vararg-bind", name, i);
+                    return -1;
+                }
+            }
+            if (ty_frame_set_local(&frame, name_buf, collected) != 0) {
+                ty_value_free(&collected);
+                ty_frame_free(&frame);
+                ty_env_free(&globals);
+                pending_eval_failure(context, "function-vararg-bind", name, i);
+                return -1;
+            }
+            continue;
+        }
         bool has_arg = supplied ? (i < argc && supplied[i]) : (i < argc);
         TyValue bound = ty_none();
         if (has_arg) {
-            if (ty_frame_set_local_borrowed(&frame, name_buf, &args[i]) != 0) {
+            TyValue retained = ty_value_retain(&args[i]);
+            if ((args[i].kind != TY_VALUE_NONE && retained.kind == TY_VALUE_NONE) ||
+                ty_frame_set_local(&frame, name_buf, retained) != 0) {
                 ty_frame_free(&frame);
                 ty_env_free(&globals);
-                pending_eval_failure("function-argument-bind", name, i);
+                pending_eval_failure(context, "function-argument-bind", name, i);
                 return -1;
             }
             continue;
@@ -5053,7 +7125,7 @@ static int execute_function_with_bound_args(const TyTokenList *tokens, const TyP
             if (eval_token_expr(tokens, fn->params[i].default_start, fn->params[i].default_end, &frame, &bound) != 0) {
                 ty_frame_free(&frame);
                 ty_env_free(&globals);
-                pending_eval_failure("function-default-evaluation", name, i);
+                pending_eval_failure(context, "function-default-evaluation", name, i);
                 return -1;
             }
         }
@@ -5061,36 +7133,20 @@ static int execute_function_with_bound_args(const TyTokenList *tokens, const TyP
             ty_value_free(&bound);
             ty_frame_free(&frame);
             ty_env_free(&globals);
-            pending_eval_failure("function-default-bind", name, i);
+            pending_eval_failure(context, "function-default-bind", name, i);
             return -1;
         }
     }
 
-    const TyTokenList *old_tokens = g_exec_tokens;
-    const TyProgram *old_program = g_exec_program;
-    const TyStmtList *old_statements = g_exec_statements;
-    const char *old_path = g_exec_source_path;
-    g_exec_tokens = tokens;
-    g_exec_program = program;
-    g_exec_statements = statements;
-    g_exec_source_path = NULL;
+    const char *old_function_name = context->function_name;
+    context->function_name = name;
 
     TyExecResult result = execute_range(tokens, program, statements, start, end, &frame);
 
-    g_exec_tokens = old_tokens;
-    g_exec_program = old_program;
-    g_exec_statements = old_statements;
-    g_exec_source_path = old_path;
+    context->function_name = old_function_name;
 
     if (result.signal == TY_EXEC_RETURN || result.signal == TY_EXEC_OK) {
         if (result.signal == TY_EXEC_RETURN) {
-            /* Function results must outlive the local frame unconditionally. */
-            if (result.value.borrowed && ty_value_detach(&result.value) != 0) {
-                ty_frame_free(&frame);
-                ty_env_free(&globals);
-                pending_eval_failure("function-return-detach", name, argc);
-                return -1;
-            }
             *out = result.value;
         } else {
             const TyValue *yielded = ty_frame_lookup_const(&frame, "__yield_values");
@@ -5098,9 +7154,9 @@ static int execute_function_with_bound_args(const TyTokenList *tokens, const TyP
         }
     } else {
         if (result.signal == TY_EXEC_RAISE) {
-            pending_raise_set(ty_value_clone(&result.value));
+            pending_raise_set(context, ty_value_clone(&result.value));
         } else {
-            pending_eval_failure("function-body-control", name, (size_t)result.signal);
+            pending_eval_failure(context, "function-body-control", name, (size_t)result.signal);
         }
         ty_value_free(&result.value);
         ty_frame_free(&frame);
@@ -5113,19 +7169,37 @@ static int execute_function_with_bound_args(const TyTokenList *tokens, const TyP
 }
 
 int ty_execute_function(const TyTokenList *tokens, const TyProgram *program, const char *name, TyValue *out) {
+    clear_last_raise();
     if (!tokens || !program || !name || !out) return -1;
     TyStmtList statements;
     if (ty_parse_statement_list(tokens, program, &statements) != 0) return -1;
-    int rc = execute_function_with_args(tokens, program, &statements, name, NULL, 0, out);
+    TyEvalContext context = {
+        .tokens = tokens,
+        .program = program,
+        .statements = &statements,
+        .function_name = "<top-level>",
+        .pending_raise = ty_none(),
+    };
+    int rc = execute_function_with_args(&context, name, NULL, 0, out);
+    publish_context_raise(&context);
     ty_stmt_list_free(&statements);
     return rc;
 }
 
 int ty_execute_function_args(const TyTokenList *tokens, const TyProgram *program, const char *name, TyValue *args, size_t argc, TyValue *out) {
+    clear_last_raise();
     if (!tokens || !program || !name || !out) return -1;
     TyStmtList statements;
     if (ty_parse_statement_list(tokens, program, &statements) != 0) return -1;
-    int rc = execute_function_with_args(tokens, program, &statements, name, args, argc, out);
+    TyEvalContext context = {
+        .tokens = tokens,
+        .program = program,
+        .statements = &statements,
+        .function_name = "<top-level>",
+        .pending_raise = ty_none(),
+    };
+    int rc = execute_function_with_args(&context, name, args, argc, out);
+    publish_context_raise(&context);
     ty_stmt_list_free(&statements);
     return rc;
 }
@@ -5135,6 +7209,7 @@ int ty_execute_top_level(const TyTokenList *tokens, const TyProgram *program) {
 }
 
 int ty_execute_top_level_path(const TyTokenList *tokens, const TyProgram *program, const char *path) {
+    clear_last_raise();
     if (!tokens || !program) return -1;
     TyStmtList statements;
     if (ty_parse_statement_list(tokens, program, &statements) != 0) return -1;
@@ -5157,19 +7232,16 @@ int ty_execute_top_level_path(const TyTokenList *tokens, const TyProgram *progra
     TyFrame frame;
     ty_env_init(&globals);
     ty_frame_init(&frame, &globals);
-    const TyTokenList *old_tokens = g_exec_tokens;
-    const TyProgram *old_program = g_exec_program;
-    const TyStmtList *old_statements = g_exec_statements;
-    const char *old_path = g_exec_source_path;
-    g_exec_tokens = tokens;
-    g_exec_program = program;
-    g_exec_statements = &statements;
-    g_exec_source_path = path;
+    TyEvalContext context = {
+        .tokens = tokens,
+        .program = program,
+        .statements = &statements,
+        .source_path = path,
+        .function_name = "<top-level>",
+        .pending_raise = ty_none(),
+    };
+    frame.context = &context;
     TyExecResult result = top_statements.len == 0 ? exec_ok() : execute_range(tokens, program, &top_statements, 0, top_statements.len, &frame);
-    g_exec_tokens = old_tokens;
-    g_exec_program = old_program;
-    g_exec_statements = old_statements;
-    g_exec_source_path = old_path;
     if (result.signal == TY_EXEC_RAISE) {
         TyString message = value_to_string(&result.value);
         if (message.data) {
@@ -5178,6 +7250,7 @@ int ty_execute_top_level_path(const TyTokenList *tokens, const TyProgram *progra
         }
     }
     int rc = result.signal == TY_EXEC_OK ? 0 : -1;
+    publish_context_raise(&context);
     ty_value_free(&result.value);
     ty_frame_free(&frame);
     ty_env_free(&globals);
@@ -5215,6 +7288,11 @@ int ty_eval_selftest(void) {
     TyFrame frame;
     ty_env_init(&globals);
     ty_frame_init(&frame, &globals);
+    TyEvalContext context = {
+        .function_name = "<eval-selftest>",
+        .pending_raise = ty_none(),
+    };
+    frame.context = &context;
     int ok = 1;
     ty_frame_set_local(&frame, "x", ty_int(5));
     ty_frame_set_local(&frame, "name", ty_string_value(ty_string_from_cstr("ty")));
@@ -5222,7 +7300,7 @@ int ty_eval_selftest(void) {
     TyValue out;
     if (eval_text(&frame, "x + 7", &out) != 0 || out.kind != TY_VALUE_INT || out.as.i != 12) ok = 0;
     ty_value_free(&out);
-    if (eval_text(&frame, "\"hi \" + name", &out) != 0 || out.kind != TY_VALUE_STRING || strcmp(out.as.s.data, "hi ty") != 0) ok = 0;
+    if (eval_text(&frame, "\"hi \" + name", &out) != 0 || out.kind != TY_VALUE_STRING || strcmp(out.as.s->data, "hi ty") != 0) ok = 0;
     ty_value_free(&out);
     if (eval_text(&frame, "[1, 2, x][2]", &out) != 0 || out.kind != TY_VALUE_INT || out.as.i != 5) ok = 0;
     ty_value_free(&out);
@@ -5230,7 +7308,20 @@ int ty_eval_selftest(void) {
     ty_value_free(&out);
     if (eval_text(&frame, "len([1, 2, 3])", &out) != 0 || out.kind != TY_VALUE_INT || out.as.i != 3) ok = 0;
     ty_value_free(&out);
-    if (eval_text(&frame, "\"  z  \".strip()", &out) != 0 || out.kind != TY_VALUE_STRING || strcmp(out.as.s.data, "z") != 0) ok = 0;
+    if (eval_text(&frame, "\"  z  \".strip()", &out) != 0 || out.kind != TY_VALUE_STRING || strcmp(out.as.s->data, "z") != 0) ok = 0;
+    ty_value_free(&out);
+    if (eval_text(&frame, "\"alpha||beta||\".split(\"||\")", &out) != 0 ||
+        out.kind != TY_VALUE_LIST || out.as.list->len != 3 ||
+        out.as.list->items[0].kind != TY_VALUE_STRING || strcmp(out.as.list->items[0].as.s->data, "alpha") != 0 ||
+        out.as.list->items[1].kind != TY_VALUE_STRING || strcmp(out.as.list->items[1].as.s->data, "beta") != 0 ||
+        out.as.list->items[2].kind != TY_VALUE_STRING || out.as.list->items[2].as.s->len != 0) ok = 0;
+    ty_value_free(&out);
+    if (eval_text(&frame, "1 in 2", &out) == 0 || !context.has_pending_raise) ok = 0;
+    ty_value_free(&out);
+    TyValue raised = ty_none();
+    if (!pending_raise_take(&context, &raised) || raised.kind != TY_VALUE_STRING) ok = 0;
+    ty_value_free(&raised);
+    if (eval_text(&frame, "x + 1", &out) != 0 || out.kind != TY_VALUE_INT || out.as.i != 6 || context.has_pending_raise) ok = 0;
     ty_value_free(&out);
 
     ty_frame_free(&frame);

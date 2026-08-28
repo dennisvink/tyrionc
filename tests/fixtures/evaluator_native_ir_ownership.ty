@@ -1,0 +1,53 @@
+def native_function_block_count(function):
+    blocks = function["blocks"]
+    first = blocks[0]
+    instructions = first["instructions"]
+    return len(blocks) + len(instructions)
+
+
+def native_function_relay(function):
+    return native_function_block_count(function)
+
+
+def native_pass_is_none():
+    program = parse_program(lex("def probe():\n    pass\n"))
+    return program["items"][0]["body"][0]["value"]["kind"] == "none"
+
+
+def mutable_local_append_regression():
+    values = []
+    values.append(1)
+    alias = values
+    values.append(2)
+    assigned = []
+    assigned = assigned.append(9)
+    rows = []
+    row_index = 0
+    while row_index < 96:
+        row = []
+        value_index = 0
+        while value_index < 32:
+            row.append(value_index)
+            value_index = value_index + 1
+        rows.append(row)
+        row_index = row_index + 1
+    return len(values) * 1000000 + len(alias) * 100000 + len(rows) * 100 + len(rows[0]) + len(rows[95]) + len(assigned)
+
+
+def main():
+    pass
+    functions = __tyrion_native_ast_builder_create()
+    instruction = {"result": 0, "op": "direct_primitive_call", "type": "i32", "fields": {"primitive_id": 7}}
+    block = {"id": 0, "instructions": [instruction], "terminator": {"op": "return", "value": 0}}
+    function = {"id": 1, "name": "probe", "blocks": [block]}
+    __tyrion_native_ast_builder_append(functions, 0, function)
+    retained = __tyrion_native_ast_builder_get(functions, 0, 0)
+    lanes = __tyrion_native_ast_builder_finish(functions)
+    first_count = native_function_relay(retained)
+    second_count = native_function_relay(lanes[0][0])
+    mapped = map(lambda value: value + 1, [1, 2])
+    filtered = filter(lambda value: value > 1, mapped)
+    pass_score = 0
+    if native_pass_is_none():
+        pass_score = 1
+    return first_count + second_count + len(filtered) + pass_score

@@ -564,6 +564,8 @@ def application_direct_operator_supported(op):
 
 
 def application_direct_builtin_supported(name):
+    if name == "iter" or name == "next":
+        return True
     implementation = primitive_schema_impl_key(name)
     if implementation == "file_open" or implementation == "len" or implementation == "float" or implementation == "bool":
         return True
@@ -965,8 +967,11 @@ def analyze_application_statement(stmt, function_names, in_function, in_loop, pa
             arg_idx = 0
             for arg in expr["args"]:
                 if arg["kind"] == "kwarg":
-                    return application_analysis_fail(operation_id, "unsupported-keyword", "kwarg", path + ".arg" + str(arg_idx), arg["name"])
-                analysis = application_analysis_merge(analysis, analyze_application_expr(arg, function_names, path + ".arg" + str(arg_idx)))
+                    if arg["name"] != "sep" and arg["name"] != "end" and arg["name"] != "file" and arg["name"] != "flush":
+                        return application_analysis_fail(operation_id, "unsupported-keyword", "kwarg", path + ".arg" + str(arg_idx), arg["name"])
+                    analysis = application_analysis_merge(analysis, analyze_application_expr(arg["value"], function_names, path + ".arg" + str(arg_idx)))
+                else:
+                    analysis = application_analysis_merge(analysis, analyze_application_expr(arg, function_names, path + ".arg" + str(arg_idx)))
                 arg_idx = arg_idx + 1
             return analysis
         return application_analysis_merge(analysis, analyze_application_expr(expr, function_names, path + ".value"))

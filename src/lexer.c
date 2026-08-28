@@ -50,6 +50,7 @@ static bool ident_continue(unsigned char ch) {
 static TyTokenKind keyword_kind(const char *start, size_t len) {
 #define KW(text, kind) if (len == sizeof(text) - 1u && memcmp(start, text, len) == 0) return kind
     KW("def", TY_TOKEN_KW_DEF);
+    KW("del", TY_TOKEN_KW_DEL);
     KW("class", TY_TOKEN_KW_CLASS);
     KW("if", TY_TOKEN_KW_IF);
     KW("elif", TY_TOKEN_KW_ELIF);
@@ -75,7 +76,6 @@ static TyTokenKind keyword_kind(const char *start, size_t len) {
     KW("None", TY_TOKEN_KW_NONE);
     KW("break", TY_TOKEN_KW_BREAK);
     KW("continue", TY_TOKEN_KW_CONTINUE);
-    KW("next", TY_TOKEN_KW_CONTINUE);
     KW("unless", TY_TOKEN_KW_UNLESS);
     KW("lambda", TY_TOKEN_KW_LAMBDA);
     KW("yield", TY_TOKEN_KW_YIELD);
@@ -106,8 +106,23 @@ const char *ty_token_kind_name(TyTokenKind kind) {
         case TY_TOKEN_MINUS: return "MINUS";
         case TY_TOKEN_STAR: return "STAR";
         case TY_TOKEN_SLASH: return "SLASH";
+        case TY_TOKEN_FLOOR: return "FLOOR";
         case TY_TOKEN_PERCENT: return "PERCENT";
         case TY_TOKEN_PLUSEQ: return "PLUSEQ";
+        case TY_TOKEN_FLOOREQ: return "FLOOREQ";
+        case TY_TOKEN_POW: return "POW";
+        case TY_TOKEN_POWEQ: return "POWEQ";
+        case TY_TOKEN_AMP: return "AMP";
+        case TY_TOKEN_CARET: return "CARET";
+        case TY_TOKEN_TILDE: return "TILDE";
+        case TY_TOKEN_LSHIFT: return "LSHIFT";
+        case TY_TOKEN_RSHIFT: return "RSHIFT";
+        case TY_TOKEN_AMPEQ: return "AMPEQ";
+        case TY_TOKEN_CARETEQ: return "CARETEQ";
+        case TY_TOKEN_LSHIFTEQ: return "LSHIFTEQ";
+        case TY_TOKEN_RSHIFTEQ: return "RSHIFTEQ";
+        case TY_TOKEN_PIPE: return "PIPE";
+        case TY_TOKEN_PIPEEQ: return "PIPEEQ";
         case TY_TOKEN_EQ: return "EQ";
         case TY_TOKEN_EQEQ: return "EQEQ";
         case TY_TOKEN_NE: return "NE";
@@ -116,6 +131,7 @@ const char *ty_token_kind_name(TyTokenKind kind) {
         case TY_TOKEN_GT: return "GT";
         case TY_TOKEN_GE: return "GE";
         case TY_TOKEN_KW_DEF: return "KW_DEF";
+        case TY_TOKEN_KW_DEL: return "KW_DEL";
         case TY_TOKEN_KW_CLASS: return "KW_CLASS";
         case TY_TOKEN_KW_IF: return "KW_IF";
         case TY_TOKEN_KW_ELIF: return "KW_ELIF";
@@ -191,10 +207,16 @@ int ty_lex_source(const TySource *source, TyTokenList *out) {
                 continue;
             }
             if (*scan == '#') {
+                bool module_source_marker = (size_t)(end - scan) >= 16u &&
+                                            memcmp(scan, "# module-source:", 16u) == 0;
                 while (scan < end && *scan != '\n') scan++;
                 if (scan < end) scan++;
                 p = scan;
-                line++;
+                if (module_source_marker) {
+                    line = 1;
+                } else {
+                    line++;
+                }
                 column = 1;
                 continue;
             }
@@ -290,6 +312,18 @@ int ty_lex_source(const TySource *source, TyTokenList *out) {
             else if (p[0] == '<' && p[1] == '=') { kind = TY_TOKEN_LE; len = 2; }
             else if (p[0] == '>' && p[1] == '=') { kind = TY_TOKEN_GE; len = 2; }
             else if (p[0] == '+' && p[1] == '=') { kind = TY_TOKEN_PLUSEQ; len = 2; }
+            else if (p[0] == '|' && p[1] == '=') { kind = TY_TOKEN_PIPEEQ; len = 2; }
+            else if (p[0] == '/' && p[1] == '/' && p[2] == '=') { kind = TY_TOKEN_FLOOREQ; len = 3; }
+            else if (p[0] == '/' && p[1] == '/') { kind = TY_TOKEN_FLOOR; len = 2; }
+            else if (p[0] == '/' && p[1] == '=') { kind = TY_TOKEN_FLOOREQ; len = 2; }
+            else if (p[0] == '*' && p[1] == '*' && p[2] == '=') { kind = TY_TOKEN_POWEQ; len = 3; }
+            else if (p[0] == '*' && p[1] == '*') { kind = TY_TOKEN_POW; len = 2; }
+            else if (p[0] == '&' && p[1] == '=') { kind = TY_TOKEN_AMPEQ; len = 2; }
+            else if (p[0] == '^' && p[1] == '=') { kind = TY_TOKEN_CARETEQ; len = 2; }
+            else if (p[0] == '<' && p[1] == '<' && p[2] == '=') { kind = TY_TOKEN_LSHIFTEQ; len = 3; }
+            else if (p[0] == '>' && p[1] == '>' && p[2] == '=') { kind = TY_TOKEN_RSHIFTEQ; len = 3; }
+            else if (p[0] == '<' && p[1] == '<') { kind = TY_TOKEN_LSHIFT; len = 2; }
+            else if (p[0] == '>' && p[1] == '>') { kind = TY_TOKEN_RSHIFT; len = 2; }
         }
         if (kind == TY_TOKEN_UNKNOWN) {
             switch (ch) {
@@ -303,6 +337,10 @@ int ty_lex_source(const TySource *source, TyTokenList *out) {
                 case ':': kind = TY_TOKEN_COLON; break;
                 case '.': kind = TY_TOKEN_DOT; break;
                 case '+': kind = TY_TOKEN_PLUS; break;
+                case '|': kind = TY_TOKEN_PIPE; break;
+                case '&': kind = TY_TOKEN_AMP; break;
+                case '^': kind = TY_TOKEN_CARET; break;
+                case '~': kind = TY_TOKEN_TILDE; break;
                 case '-': kind = TY_TOKEN_MINUS; break;
                 case '*': kind = TY_TOKEN_STAR; break;
                 case '/': kind = TY_TOKEN_SLASH; break;

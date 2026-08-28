@@ -17,17 +17,22 @@ make
 Place the Tyrion source repository next to this repository, then run:
 
 ```sh
+../tyrion/compiler/build_native_packages.sh
+
 ./build/tyrionc \
-  --exec-call ../tyrion/tyrionc.ty \
-  build_native \
+  --selfhost-cli ../tyrion/tyrionc.ty \
+  --build \
   ../tyrion/tyrionc.ty \
-  ../tyrion/build/c1
+  --out ../tyrion/build/c1 \
+  --ext-dir ../tyrion/extensions
 ```
 
 ## Repository layout
 
 - `src/` and `include/` contain the C bootstrap compiler.
-- `tyrionc.ty` and `compiler/` contain the archived seed compiler sources.
+- `tyrionc.ty` and `compiler/` contain archived seed compiler sources for
+  historical recovery reference. The production recovery path always executes
+  the current compiler source in the adjacent `tyrion` repository.
 - `examples/` contains Tyrion programs and extension examples.
 
 ## License

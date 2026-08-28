@@ -12705,7 +12705,7 @@ def runtime_native_linux_aarch64_line(line):
     line = runtime_native_replace_all(line, "b _exit", "b exit")
     if line == ".subsections_via_symbols":
         line = ""
-    if line.strip() == "ret":
+    if trim_spaces(line) == "ret":
         # GNU as defers `ldr xN, =imm` constants to literal pools. Large
         # generated functions need bounded, non-fallthrough pool sites.
         line = line + "\n    .ltorg"
@@ -12739,7 +12739,7 @@ def runtime_native_linux_aarch64_asm_text(text):
 def runtime_native_append_target_asm_text(out, text, target):
     if target["backend"] == "darwin-aarch64":
         return asm_raw(out, text)
-    lines = text.split("\n")
+    lines = split_inventory_text(text, "\n")
     idx = 0
     while idx < len(lines):
         line = lines[idx]
@@ -12771,7 +12771,7 @@ def runtime_native_target_asm_text(text, target):
 def runtime_native_x86_asm_line(line):
     # Runtime-direct assembly is assembled from complete and partial semantic
     # fragments. Translate only after those fragments have formed full lines.
-    line = line.strip()
+    line = trim_spaces(line)
     line = runtime_native_linux_aarch64_line(line)
     if line == "":
         return ""
@@ -12798,7 +12798,7 @@ def runtime_native_x86_virtual_state_text():
 
 def runtime_native_x86_asm_body_text(text):
     out = ""
-    lines = text.split("\n")
+    lines = split_inventory_text(text, "\n")
     idx = 0
     while idx < len(lines):
         out = out + runtime_native_x86_asm_line(lines[idx])
@@ -13027,6 +13027,8 @@ def emit_native_runtime_direct_data_core(out, target):
     main_suffix = main_suffix + "    mov w0, #0\n"
     main_suffix = main_suffix + "    ldp x29, x30, [sp], #32\n    ret\n"
     text_suffix = ".section __TEXT,__text,regular,pure_instructions\n.p2align 2\n__tyrion_app_write:\n"
+    if target["backend"] == "darwin-aarch64":
+        text_suffix = text_suffix + ".globl memmove\n.set memmove, _memmove\n.globl pow\n.set pow, _pow\n"
     text_suffix = text_suffix + "    mov x2, x1\n    mov x1, x0\n"
     text_suffix = text_suffix + "    mov x0, #1\n    b _write\n"
     text_suffix = text_suffix + "__tyrion_app_truthy:\n"
@@ -13670,6 +13672,7 @@ def emit_native_runtime_direct_data_files(out, target):
 
 def emit_native_runtime_direct_data_collections(out, target):
     text = "# tyrion-app-component: collections\n" + native_runtime_direct_collections_text()
+    if target["backend"] == "darwin-aarch64":
     return asm_cstr(out, "L_native_runtime_direct_collection_suffix", runtime_native_target_asm_text(text, target))
 
 def native_runtime_direct_collections_text():
@@ -15656,13 +15659,6 @@ def emit_native_lex_keyword_runtime(out, target):
     asm_line(out, "bl " + asm_call_name(target, "memcmp"))
     asm_line(out, "cbz w0, L_native_lex_keyword_match_25")
     asm_label(out, "L_native_lex_keyword_next_25")
-    asm_line(out, "cmp x21, #4")
-    asm_line(out, "b.ne L_native_lex_keyword_next_26")
-    asm_line(out, "mov x0, x19")
-    asm_addr(out, target, "x1", "L_native_lex_keyword_text_26")
-    asm_line(out, "mov x2, #4")
-    asm_line(out, "bl " + asm_call_name(target, "memcmp"))
-    asm_line(out, "cbz w0, L_native_lex_keyword_match_26")
     asm_label(out, "L_native_lex_keyword_next_26")
     asm_line(out, "cmp x21, #6")
     asm_line(out, "b.ne L_native_lex_keyword_next_27")
@@ -15768,9 +15764,6 @@ def emit_native_lex_keyword_runtime(out, target):
     asm_label(out, "L_native_lex_keyword_match_25")
     asm_addr(out, target, "x0", "L_native_lex_keyword_kind_25")
     asm_line(out, "b L_native_lex_keyword_return")
-    asm_label(out, "L_native_lex_keyword_match_26")
-    asm_addr(out, target, "x0", "L_native_lex_keyword_kind_26")
-    asm_line(out, "b L_native_lex_keyword_return")
     asm_label(out, "L_native_lex_keyword_match_27")
     asm_addr(out, target, "x0", "L_native_lex_keyword_kind_27")
     asm_line(out, "b L_native_lex_keyword_return")
@@ -15838,8 +15831,6 @@ def emit_native_lex_keyword_runtime(out, target):
     asm_cstr(out, "L_native_lex_keyword_kind_24", "KW_BREAK")
     asm_cstr(out, "L_native_lex_keyword_text_25", "continue")
     asm_cstr(out, "L_native_lex_keyword_kind_25", "KW_CONTINUE")
-    asm_cstr(out, "L_native_lex_keyword_text_26", "next")
-    asm_cstr(out, "L_native_lex_keyword_kind_26", "KW_CONTINUE")
     asm_cstr(out, "L_native_lex_keyword_text_27", "unless")
     asm_cstr(out, "L_native_lex_keyword_kind_27", "KW_UNLESS")
     asm_cstr(out, "L_native_lex_keyword_text_28", "lambda")

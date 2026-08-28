@@ -7,23 +7,23 @@
 
 def static_extension_manifest_scalar(source, key):
     prefix = key + " = \""
-    for line in source.split("\n"):
-        line = line.strip()
+    for line in split_inventory_text(source, "\n"):
+        line = trim_spaces(line)
         if line.startswith(prefix) and line.endswith("\""):
             return line[len(prefix):len(line) - 1]
     return ""
 
 def static_extension_manifest_sources(source):
     prefix = "sources = ["
-    for line in source.split("\n"):
-        line = line.strip()
+    for line in split_inventory_text(source, "\n"):
+        line = trim_spaces(line)
         if line.startswith(prefix) and line.endswith("]"):
-            body = line[len(prefix):len(line) - 1].strip()
+            body = trim_spaces(line[len(prefix):len(line) - 1])
             if body == "":
                 return []
             sources = []
-            for item in body.split(","):
-                item = item.strip()
+            for item in split_inventory_text(body, ","):
+                item = trim_spaces(item)
                 if len(item) < 2 or not item.startswith("\"") or not item.endswith("\""):
                     fail("invalid static extension sources list")
                 value = item[1:len(item) - 1]

@@ -170,13 +170,6 @@ static size_t skip_to_next_statement(const TyTokenList *tokens, size_t i) {
     return i;
 }
 
-typedef struct ExprParser {
-    const TyTokenList *tokens;
-    size_t pos;
-    size_t end;
-    TyExprInventory *inventory;
-} ExprParser;
-
 typedef struct AstParser {
     const TyTokenList *tokens;
     size_t pos;
@@ -284,6 +277,18 @@ static double token_float_value(const TyToken *token) {
 static int ast_parse_or(AstParser *parser, TyExpr **out);
 
 static int ast_parse_call_arg(AstParser *parser, TyExpr **out) {
+    if (ast_match(parser, TY_TOKEN_STAR)) {
+        TyExpr *value = NULL;
+        if (ast_parse_or(parser, &value) != 0) return -1;
+        TyExpr *starred = expr_new(TY_EXPR_STARRED);
+        if (!starred) {
+            ty_expr_free(value);
+            return -1;
+        }
+        starred->left = value;
+        *out = starred;
+        return 0;
+    }
     if (ast_peek(parser) == TY_TOKEN_IDENTIFIER &&
         parser->pos + 1 < parser->end &&
         parser->tokens->items[parser->pos + 1].kind == TY_TOKEN_EQ) {
@@ -615,6 +620,40 @@ static int ast_parse_postfix(AstParser *parser, TyExpr **out) {
                 ty_expr_free(call);
                 return -1;
             }
+            if (call->text.data && call->text.len == 6 && memcmp(call->text.data, "update", 6) == 0) {
+                TyExpr *helper = expr_new(TY_EXPR_CALL);
+                TyExpr *callee = expr_new(TY_EXPR_VAR);
+                TyExpr *other = expr_new(TY_EXPR_NONE);
+                TyExpr *keywords = expr_new(TY_EXPR_DICT);
+                if (!helper || !callee || !other || !keywords) {
+                    ty_expr_free(helper); ty_expr_free(callee); ty_expr_free(other); ty_expr_free(keywords); ty_expr_free(call); return -1;
+                }
+                callee->text = ty_string_from_cstr("__tyrion_method_dict_update");
+                helper->left = callee;
+                if (expr_child_push(helper, call->left) != 0) { call->left = NULL; ty_expr_free(helper); ty_expr_free(other); ty_expr_free(keywords); ty_expr_free(call); return -1; }
+                call->left = NULL;
+                for (size_t i = 0; i < call->children.len; i++) {
+                    TyExpr *arg = call->children.items[i];
+                    if (arg->kind == TY_EXPR_KWARG) {
+                        TyExpr *key = expr_new(TY_EXPR_STRING);
+                        if (!key || expr_child_push(keywords, key) != 0 || expr_child_push(keywords, arg->left) != 0) { ty_expr_free(key); ty_expr_free(helper); ty_expr_free(other); ty_expr_free(keywords); ty_expr_free(call); return -1; }
+                        key->text = ty_string_copy(arg->text.data, arg->text.len);
+                        arg->left = NULL;
+                    } else if (other->kind == TY_EXPR_NONE) {
+                        ty_expr_free(other); other = arg;
+                    } else {
+                        ty_expr_free(arg);
+                    }
+                }
+                if (expr_child_push(helper, other) != 0 || expr_child_push(helper, keywords) != 0) { ty_expr_free(helper); ty_expr_free(call); return -1; }
+                free(call->children.items);
+                call->children.items = NULL;
+                call->children.len = 0;
+                call->children.cap = 0;
+                ty_expr_free(call);
+                *out = helper;
+                continue;
+            }
             *out = call;
             continue;
         }
@@ -650,6 +689,26 @@ static int ast_parse_postfix(AstParser *parser, TyExpr **out) {
             if (!ast_match(parser, TY_TOKEN_RPAREN)) {
                 ty_expr_free(call);
                 return -1;
+            }
+            if (call->text.data && call->text.len == 8 && memcmp(call->text.data, "fromkeys", 8) == 0 &&
+                call->left && call->left->kind == TY_EXPR_VAR && call->left->text.len == 4 && memcmp(call->left->text.data, "dict", 4) == 0) {
+                TyExpr *helper = expr_new(TY_EXPR_CALL);
+                TyExpr *callee = expr_new(TY_EXPR_VAR);
+                if (!helper || !callee) { ty_expr_free(helper); ty_expr_free(callee); ty_expr_free(call); return -1; }
+                callee->text = ty_string_from_cstr("__tyrion_dict_fromkeys");
+                helper->left = callee;
+                for (size_t i = 0; i < call->children.len; i++) {
+                    if (expr_child_push(helper, call->children.items[i]) != 0) { call->children.items[i] = NULL; ty_expr_free(helper); ty_expr_free(call); return -1; }
+                    call->children.items[i] = NULL;
+                }
+                if (helper->children.len == 1) {
+                    TyExpr *none = expr_new(TY_EXPR_NONE);
+                    if (!none || expr_child_push(helper, none) != 0) { ty_expr_free(none); ty_expr_free(helper); ty_expr_free(call); return -1; }
+                }
+                ty_expr_free(call->left); call->left = NULL;
+                ty_expr_free(call);
+                *out = helper;
+                continue;
             }
             *out = call;
             continue;
@@ -700,8 +759,11 @@ static int ast_parse_postfix(AstParser *parser, TyExpr **out) {
     }
 }
 
+static int ast_parse_binary_layer(AstParser *parser, TyExpr **out, int level);
+static int ast_parse_power(AstParser *parser, TyExpr **out);
+
 static int ast_parse_unary(AstParser *parser, TyExpr **out) {
-    if (ast_peek(parser) == TY_TOKEN_KW_NOT || ast_peek(parser) == TY_TOKEN_MINUS) {
+    if (ast_peek(parser) == TY_TOKEN_KW_NOT || ast_peek(parser) == TY_TOKEN_MINUS || ast_peek(parser) == TY_TOKEN_TILDE) {
         TyTokenKind op = ast_peek(parser);
         parser->pos++;
         TyExpr *expr = expr_new(TY_EXPR_UNARY);
@@ -714,17 +776,46 @@ static int ast_parse_unary(AstParser *parser, TyExpr **out) {
         *out = expr;
         return 0;
     }
-    return ast_parse_postfix(parser, out);
+    return ast_parse_power(parser, out);
 }
 
-static int ast_parse_binary_layer(AstParser *parser, TyExpr **out, int level);
-
 static bool ast_level_op(TyTokenKind kind, int level) {
-    if (level == 0) return kind == TY_TOKEN_STAR || kind == TY_TOKEN_SLASH || kind == TY_TOKEN_PERCENT;
+    if (level == 0) return kind == TY_TOKEN_STAR || kind == TY_TOKEN_SLASH || kind == TY_TOKEN_FLOOR || kind == TY_TOKEN_PERCENT;
     if (level == 1) return kind == TY_TOKEN_PLUS || kind == TY_TOKEN_MINUS;
-    if (level == 2) return is_cmp_operator(kind);
-    if (level == 3) return kind == TY_TOKEN_KW_AND;
+    if (level == 2) return kind == TY_TOKEN_LSHIFT || kind == TY_TOKEN_RSHIFT;
+    if (level == 3) return kind == TY_TOKEN_AMP;
+    if (level == 4) return kind == TY_TOKEN_CARET;
+    if (level == 5) return kind == TY_TOKEN_PIPE;
+    if (level == 6) return is_cmp_operator(kind);
+    if (level == 7) return kind == TY_TOKEN_KW_AND;
     return kind == TY_TOKEN_KW_OR;
+}
+
+/* Exponentiation binds tighter than multiplication, associates to the right,
+ * and has lower precedence than a leading unary operator on its left.  Using
+ * unary for the right operand also permits forms such as 2 ** -1. */
+static int ast_parse_power(AstParser *parser, TyExpr **out) {
+    if (ast_parse_postfix(parser, out) != 0) return -1;
+    if (ast_peek(parser) != TY_TOKEN_POW) return 0;
+    parser->pos++;
+    TyExpr *right = NULL;
+    if (ast_parse_unary(parser, &right) != 0) {
+        ty_expr_free(*out);
+        *out = NULL;
+        return -1;
+    }
+    TyExpr *binary = expr_new(TY_EXPR_BINARY);
+    if (!binary) {
+        ty_expr_free(right);
+        ty_expr_free(*out);
+        *out = NULL;
+        return -1;
+    }
+    binary->op = TY_TOKEN_POW;
+    binary->left = *out;
+    binary->right = right;
+    *out = binary;
+    return 0;
 }
 
 static int ast_parse_binary_layer(AstParser *parser, TyExpr **out, int level) {
@@ -753,206 +844,13 @@ static int ast_parse_binary_layer(AstParser *parser, TyExpr **out, int level) {
 }
 
 static int ast_parse_or(AstParser *parser, TyExpr **out) {
-    return ast_parse_binary_layer(parser, out, 4);
-}
-
-static TyTokenKind expr_peek(const ExprParser *parser) {
-    if (parser->pos >= parser->end || parser->pos >= parser->tokens->len) return TY_TOKEN_EOF;
-    return parser->tokens->items[parser->pos].kind;
-}
-
-static bool expr_match(ExprParser *parser, TyTokenKind kind) {
-    if (expr_peek(parser) != kind) return false;
-    parser->pos++;
-    return true;
+    return ast_parse_binary_layer(parser, out, 8);
 }
 
 static bool is_cmp_operator(TyTokenKind kind) {
     return kind == TY_TOKEN_EQEQ || kind == TY_TOKEN_NE || kind == TY_TOKEN_LT ||
            kind == TY_TOKEN_LE || kind == TY_TOKEN_GT || kind == TY_TOKEN_GE ||
            kind == TY_TOKEN_KW_IN;
-}
-
-static int parse_expr_or(ExprParser *parser);
-
-static int parse_expr_primary(ExprParser *parser) {
-    TyTokenKind kind = expr_peek(parser);
-    if (kind == TY_TOKEN_INT || kind == TY_TOKEN_FLOAT || kind == TY_TOKEN_STRING || kind == TY_TOKEN_KW_TRUE ||
-        kind == TY_TOKEN_KW_FALSE || kind == TY_TOKEN_KW_NONE) {
-        parser->inventory->expression_count++;
-        parser->inventory->literal_count++;
-        parser->pos++;
-        return 0;
-    }
-    if (kind == TY_TOKEN_IDENTIFIER || kind == TY_TOKEN_KW_LAMBDA) {
-        if (kind == TY_TOKEN_KW_LAMBDA ||
-            (parser->tokens->items[parser->pos].len == 6 &&
-             parser->tokens->items[parser->pos].lexeme &&
-             memcmp(parser->tokens->items[parser->pos].lexeme, "lambda", 6) == 0)) {
-            parser->inventory->expression_count++;
-            parser->pos++;
-            if (!expr_match(parser, TY_TOKEN_IDENTIFIER)) return -1;
-            if (!expr_match(parser, TY_TOKEN_COLON)) return -1;
-            return parse_expr_or(parser);
-        }
-        parser->inventory->expression_count++;
-        parser->inventory->variable_count++;
-        parser->pos++;
-        return 0;
-    }
-    if (expr_match(parser, TY_TOKEN_LPAREN)) {
-        if (expr_peek(parser) != TY_TOKEN_RPAREN && parse_expr_or(parser) != 0) return -1;
-        return expr_match(parser, TY_TOKEN_RPAREN) ? 0 : -1;
-    }
-    if (expr_match(parser, TY_TOKEN_LBRACKET)) {
-        parser->inventory->expression_count++;
-        parser->inventory->list_count++;
-        if (expr_peek(parser) != TY_TOKEN_RBRACKET) {
-            while (true) {
-                if (parse_expr_or(parser) != 0) return -1;
-                if (!expr_match(parser, TY_TOKEN_COMMA)) break;
-                if (expr_peek(parser) == TY_TOKEN_RBRACKET) break;
-            }
-        }
-        return expr_match(parser, TY_TOKEN_RBRACKET) ? 0 : -1;
-    }
-    if (expr_match(parser, TY_TOKEN_LBRACE)) {
-        parser->inventory->expression_count++;
-        parser->inventory->dict_count++;
-        if (expr_peek(parser) != TY_TOKEN_RBRACE) {
-            while (true) {
-                if (parse_expr_or(parser) != 0) return -1;
-                if (!expr_match(parser, TY_TOKEN_COLON)) return -1;
-                if (parse_expr_or(parser) != 0) return -1;
-                if (!expr_match(parser, TY_TOKEN_COMMA)) break;
-                if (expr_peek(parser) == TY_TOKEN_RBRACE) break;
-            }
-        }
-        return expr_match(parser, TY_TOKEN_RBRACE) ? 0 : -1;
-    }
-    return -1;
-}
-
-static int parse_expr_postfix(ExprParser *parser) {
-    if (parse_expr_primary(parser) != 0) return -1;
-    while (true) {
-        if (expr_match(parser, TY_TOKEN_LPAREN)) {
-            parser->inventory->expression_count++;
-            parser->inventory->call_count++;
-            if (expr_peek(parser) != TY_TOKEN_RPAREN) {
-                while (true) {
-                    if (expr_peek(parser) == TY_TOKEN_IDENTIFIER &&
-                        parser->pos + 1 < parser->end &&
-                        parser->tokens->items[parser->pos + 1].kind == TY_TOKEN_EQ) {
-                        parser->pos += 2;
-                    }
-                    if (parse_expr_or(parser) != 0) return -1;
-                    if (!expr_match(parser, TY_TOKEN_COMMA)) break;
-                    if (expr_peek(parser) == TY_TOKEN_RPAREN) break;
-                }
-            }
-            if (!expr_match(parser, TY_TOKEN_RPAREN)) return -1;
-            continue;
-        }
-        if (expr_match(parser, TY_TOKEN_DOT)) {
-            if (!expr_match(parser, TY_TOKEN_IDENTIFIER)) return -1;
-            if (expr_match(parser, TY_TOKEN_LPAREN)) {
-                parser->inventory->expression_count++;
-                parser->inventory->method_call_count++;
-                if (expr_peek(parser) != TY_TOKEN_RPAREN) {
-                    while (true) {
-                        if (expr_peek(parser) == TY_TOKEN_IDENTIFIER &&
-                            parser->pos + 1 < parser->end &&
-                            parser->tokens->items[parser->pos + 1].kind == TY_TOKEN_EQ) {
-                            parser->pos += 2;
-                        }
-                        if (parse_expr_or(parser) != 0) return -1;
-                        if (!expr_match(parser, TY_TOKEN_COMMA)) break;
-                        if (expr_peek(parser) == TY_TOKEN_RPAREN) break;
-                    }
-                }
-                if (!expr_match(parser, TY_TOKEN_RPAREN)) return -1;
-            }
-            continue;
-        }
-        if (expr_match(parser, TY_TOKEN_LBRACKET)) {
-            parser->inventory->expression_count++;
-            parser->inventory->index_count++;
-            if (expr_peek(parser) != TY_TOKEN_COLON && expr_peek(parser) != TY_TOKEN_RBRACKET) {
-                if (parse_expr_or(parser) != 0) return -1;
-            }
-            if (expr_match(parser, TY_TOKEN_COLON)) {
-                if (expr_peek(parser) != TY_TOKEN_RBRACKET) {
-                    if (parse_expr_or(parser) != 0) return -1;
-                }
-            }
-            if (!expr_match(parser, TY_TOKEN_RBRACKET)) return -1;
-            continue;
-        }
-        return 0;
-    }
-}
-
-static int parse_expr_unary(ExprParser *parser) {
-    if (expr_match(parser, TY_TOKEN_KW_NOT) || expr_match(parser, TY_TOKEN_MINUS)) {
-        parser->inventory->expression_count++;
-        parser->inventory->unary_count++;
-        return parse_expr_unary(parser);
-    }
-    return parse_expr_postfix(parser);
-}
-
-static int parse_expr_mul(ExprParser *parser) {
-    if (parse_expr_unary(parser) != 0) return -1;
-    while (expr_peek(parser) == TY_TOKEN_STAR || expr_peek(parser) == TY_TOKEN_SLASH || expr_peek(parser) == TY_TOKEN_PERCENT) {
-        parser->inventory->expression_count++;
-        parser->inventory->binary_count++;
-        parser->pos++;
-        if (parse_expr_unary(parser) != 0) return -1;
-    }
-    return 0;
-}
-
-static int parse_expr_add(ExprParser *parser) {
-    if (parse_expr_mul(parser) != 0) return -1;
-    while (expr_peek(parser) == TY_TOKEN_PLUS || expr_peek(parser) == TY_TOKEN_MINUS) {
-        parser->inventory->expression_count++;
-        parser->inventory->binary_count++;
-        parser->pos++;
-        if (parse_expr_mul(parser) != 0) return -1;
-    }
-    return 0;
-}
-
-static int parse_expr_cmp(ExprParser *parser) {
-    if (parse_expr_add(parser) != 0) return -1;
-    while (is_cmp_operator(expr_peek(parser))) {
-        parser->inventory->expression_count++;
-        parser->inventory->binary_count++;
-        parser->pos++;
-        if (parse_expr_add(parser) != 0) return -1;
-    }
-    return 0;
-}
-
-static int parse_expr_and(ExprParser *parser) {
-    if (parse_expr_cmp(parser) != 0) return -1;
-    while (expr_match(parser, TY_TOKEN_KW_AND)) {
-        parser->inventory->expression_count++;
-        parser->inventory->binary_count++;
-        if (parse_expr_cmp(parser) != 0) return -1;
-    }
-    return 0;
-}
-
-static int parse_expr_or(ExprParser *parser) {
-    if (parse_expr_and(parser) != 0) return -1;
-    while (expr_match(parser, TY_TOKEN_KW_OR)) {
-        parser->inventory->expression_count++;
-        parser->inventory->binary_count++;
-        if (parse_expr_and(parser) != 0) return -1;
-    }
-    return 0;
 }
 
 static size_t find_line_end(const TyTokenList *tokens, size_t i, size_t end) {
@@ -994,7 +892,7 @@ static size_t find_assignment_eq(const TyTokenList *tokens, size_t i, size_t end
         if (kind == TY_TOKEN_LPAREN || kind == TY_TOKEN_LBRACKET || kind == TY_TOKEN_LBRACE) depth++;
         else if (kind == TY_TOKEN_RPAREN || kind == TY_TOKEN_RBRACKET || kind == TY_TOKEN_RBRACE) {
             if (depth > 0) depth--;
-        } else if (depth == 0 && (kind == TY_TOKEN_EQ || kind == TY_TOKEN_PLUSEQ)) {
+        } else if (depth == 0 && (kind == TY_TOKEN_EQ || kind == TY_TOKEN_PLUSEQ || kind == TY_TOKEN_PIPEEQ || kind == TY_TOKEN_FLOOREQ || kind == TY_TOKEN_POWEQ || kind == TY_TOKEN_AMPEQ || kind == TY_TOKEN_CARETEQ || kind == TY_TOKEN_LSHIFTEQ || kind == TY_TOKEN_RSHIFTEQ)) {
             return i;
         } else if (depth == 0 && is_expr_stop(kind)) {
             return end;
@@ -1016,16 +914,62 @@ size_t ty_tokens_assignment_eq(const TyTokenList *tokens, size_t start, size_t e
     return find_assignment_eq(tokens, start, end);
 }
 
+static void expression_inventory_add(const TyExpr *expr, TyExprInventory *inventory) {
+    if (!expr || !inventory) return;
+    inventory->expression_count++;
+    switch (expr->kind) {
+        case TY_EXPR_NONE:
+        case TY_EXPR_BOOL:
+        case TY_EXPR_INT:
+        case TY_EXPR_FLOAT:
+        case TY_EXPR_STRING:
+            inventory->literal_count++;
+            break;
+        case TY_EXPR_VAR:
+            inventory->variable_count++;
+            break;
+        case TY_EXPR_CALL:
+            inventory->call_count++;
+            break;
+        case TY_EXPR_METHOD_CALL:
+            inventory->method_call_count++;
+            break;
+        case TY_EXPR_INDEX:
+        case TY_EXPR_SLICE:
+            inventory->index_count++;
+            break;
+        case TY_EXPR_LIST:
+        case TY_EXPR_TUPLE:
+        case TY_EXPR_SET:
+        case TY_EXPR_LIST_COMP:
+            inventory->list_count++;
+            break;
+        case TY_EXPR_DICT:
+        case TY_EXPR_DICT_COMP:
+            inventory->dict_count++;
+            break;
+        case TY_EXPR_BINARY:
+            inventory->binary_count++;
+            break;
+        case TY_EXPR_UNARY:
+            inventory->unary_count++;
+            break;
+        default:
+            break;
+    }
+    expression_inventory_add(expr->left, inventory);
+    expression_inventory_add(expr->right, inventory);
+    for (size_t i = 0; i < expr->children.len; i++) {
+        expression_inventory_add(expr->children.items[i], inventory);
+    }
+}
+
 static void parse_expression_range(const TyTokenList *tokens, size_t start, size_t end, TyExprInventory *inventory) {
     while (start < end && start < tokens->len && is_trivia(tokens->items[start].kind)) start++;
     while (end > start && is_trivia(tokens->items[end - 1].kind)) end--;
     if (start >= end) return;
-    ExprParser parser;
-    parser.tokens = tokens;
-    parser.pos = start;
-    parser.end = end;
-    parser.inventory = inventory;
-    if (parse_expr_or(&parser) != 0 || parser.pos != end) {
+    TyExpr *expr = NULL;
+    if (ty_parse_expression_tokens(tokens, start, end, &expr) != 0) {
         if (inventory->parse_error_count < 20 && start < tokens->len) {
             fprintf(stderr, "expr parse error at %zu:%zu near", tokens->items[start].line, tokens->items[start].column);
             size_t limit = end < start + 12 ? end : start + 12;
@@ -1037,7 +981,10 @@ static void parse_expression_range(const TyTokenList *tokens, size_t start, size
             fprintf(stderr, "\n");
         }
         inventory->parse_error_count++;
+        return;
     }
+    expression_inventory_add(expr, inventory);
+    ty_expr_free(expr);
 }
 
 int ty_parse_expression_tokens(const TyTokenList *tokens, size_t start, size_t end, TyExpr **out) {
@@ -1132,6 +1079,7 @@ static TyStmtKind classify_statement(const TyTokenList *tokens, size_t i, size_t
     if (kind == TY_TOKEN_KW_FINALLY) return TY_STMT_FINALLY;
     if (kind == TY_TOKEN_KW_BREAK) return TY_STMT_BREAK;
     if (kind == TY_TOKEN_KW_CONTINUE) return TY_STMT_CONTINUE;
+    if (kind == TY_TOKEN_KW_DEL) return TY_STMT_EXPR;
     size_t line_end = find_line_end(tokens, i, end);
     if (find_assignment_eq(tokens, i, line_end) < line_end) return TY_STMT_ASSIGN;
     if (kind == TY_TOKEN_IDENTIFIER || kind == TY_TOKEN_INT || kind == TY_TOKEN_FLOAT || kind == TY_TOKEN_STRING ||
@@ -1328,9 +1276,15 @@ static int parse_function(const TyTokenList *tokens, size_t *index, TyFunction *
     if (tokens->items[i].kind != TY_TOKEN_LPAREN) return -1;
     i++;
     while (i < tokens->len && tokens->items[i].kind != TY_TOKEN_RPAREN) {
-        if (tokens->items[i].kind == TY_TOKEN_IDENTIFIER) {
+        bool vararg = false;
+        if (tokens->items[i].kind == TY_TOKEN_STAR) {
+            vararg = true;
+            i++;
+        }
+        if (i < tokens->len && tokens->items[i].kind == TY_TOKEN_IDENTIFIER) {
             TyParam param;
             memset(&param, 0, sizeof(param));
+            param.vararg = vararg;
             param.name = ty_string_copy(tokens->items[i].lexeme, tokens->items[i].len);
             if (!param.name.data) return -1;
             if (param_push(out, param) != 0) {
@@ -1615,6 +1569,7 @@ int ty_parse_statement_list(const TyTokenList *tokens, const TyProgram *program,
         stmt.function_index = SIZE_MAX;
         stmt.token_start = top;
         stmt.token_end = line_end;
+        stmt.header_colon = find_header_colon(tokens, top + 1, line_end);
         stmt.body = statement_body_span(tokens, line_end, tokens->len);
         stmt.depth = top_depth;
         stmt.line = tokens->items[top].line;
@@ -1648,6 +1603,7 @@ int ty_parse_statement_list(const TyTokenList *tokens, const TyProgram *program,
             stmt.function_index = fn;
             stmt.token_start = i;
             stmt.token_end = line_end;
+            stmt.header_colon = find_header_colon(tokens, i + 1, line_end);
             stmt.body = statement_body_span(tokens, line_end, function->body.token_end);
             stmt.depth = depth;
             stmt.line = tokens->items[i].line;
@@ -1666,8 +1622,69 @@ int ty_parse_statement_list(const TyTokenList *tokens, const TyProgram *program,
     return 0;
 }
 
+static size_t expression_cache_hash(size_t start, size_t end) {
+    uint64_t value = (uint64_t)start * UINT64_C(11400714819323198485);
+    value ^= (uint64_t)end + UINT64_C(0x9e3779b97f4a7c15) + (value << 6) + (value >> 2);
+    return (size_t)value;
+}
+
+static int expression_cache_grow(TyStmtList *statements) {
+    size_t next_cap = statements->expression_cache_cap == 0 ? 256 : statements->expression_cache_cap * 2;
+    if (next_cap < statements->expression_cache_cap || next_cap > SIZE_MAX / sizeof(TyParsedExprEntry)) return -1;
+    TyParsedExprEntry *next = (TyParsedExprEntry *)calloc(next_cap, sizeof(*next));
+    if (!next) return -1;
+    for (size_t i = 0; i < statements->expression_cache_cap; i++) {
+        TyParsedExprEntry entry = statements->expression_cache[i];
+        if (!entry.occupied) continue;
+        size_t slot = expression_cache_hash(entry.start, entry.end) & (next_cap - 1u);
+        while (next[slot].occupied) slot = (slot + 1u) & (next_cap - 1u);
+        next[slot] = entry;
+    }
+    free(statements->expression_cache);
+    statements->expression_cache = next;
+    statements->expression_cache_cap = next_cap;
+    return 0;
+}
+
+int ty_statement_expression_cached(
+    const TyTokenList *tokens,
+    TyStmtList *statements,
+    size_t start,
+    size_t end,
+    const TyExpr **out
+) {
+    if (!tokens || !statements || !out || start > end || end > tokens->len) return -1;
+    if (statements->expression_cache_cap == 0 ||
+        (statements->expression_cache_len + 1u) * 10u >= statements->expression_cache_cap * 7u) {
+        if (expression_cache_grow(statements) != 0) return -1;
+    }
+    size_t slot = expression_cache_hash(start, end) & (statements->expression_cache_cap - 1u);
+    while (statements->expression_cache[slot].occupied) {
+        TyParsedExprEntry *entry = &statements->expression_cache[slot];
+        if (entry->start == start && entry->end == end) {
+            *out = entry->expr;
+            return 0;
+        }
+        slot = (slot + 1u) & (statements->expression_cache_cap - 1u);
+    }
+    TyExpr *expr = NULL;
+    if (ty_parse_expression_tokens(tokens, start, end, &expr) != 0) return -1;
+    TyParsedExprEntry *entry = &statements->expression_cache[slot];
+    entry->start = start;
+    entry->end = end;
+    entry->expr = expr;
+    entry->occupied = true;
+    statements->expression_cache_len++;
+    *out = expr;
+    return 0;
+}
+
 void ty_stmt_list_free(TyStmtList *statements) {
     if (!statements) return;
+    for (size_t i = 0; i < statements->expression_cache_cap; i++) {
+        if (statements->expression_cache[i].occupied) ty_expr_free(statements->expression_cache[i].expr);
+    }
+    free(statements->expression_cache);
     free(statements->items);
     free(statements->function_start);
     free(statements->function_end);

@@ -130,6 +130,197 @@ TyString ty_string_from_cstr(const char *data) {
     return ty_string_copy(data, strlen(data));
 }
 
+static int ty_cache_append_bytes(TyString *out, const char *data, size_t len) {
+    if (!out || (!data && len != 0) || out->len > SIZE_MAX - len - 1u) return -1;
+    char *grown = (char *)realloc(out->data, out->len + len + 1u);
+    if (!grown) return -1;
+    out->data = grown;
+    if (len != 0) memcpy(out->data + out->len, data, len);
+    out->len += len;
+    out->data[out->len] = '\0';
+    return 0;
+}
+
+static int ty_cache_append_cstr(TyString *out, const char *text) {
+    return ty_cache_append_bytes(out, text, text ? strlen(text) : 0);
+}
+
+static int ty_cache_append_size(TyString *out, size_t value) {
+    char buffer[32];
+    int written = snprintf(buffer, sizeof(buffer), "%zu", value);
+    return written > 0 && (size_t)written < sizeof(buffer) ? ty_cache_append_bytes(out, buffer, (size_t)written) : -1;
+}
+
+static int ty_cache_encode_inner(const TyValue *value, TyString *out) {
+    if (!value || !out) return -1;
+    switch (value->kind) {
+        case TY_VALUE_NONE:
+            return ty_cache_append_cstr(out, "N;");
+        case TY_VALUE_BOOL:
+            return ty_cache_append_cstr(out, value->as.b ? "B1;" : "B0;");
+        case TY_VALUE_INT: {
+            char buffer[64];
+            int written = snprintf(buffer, sizeof(buffer), "I%lld;", (long long)value->as.i);
+            return written > 0 && (size_t)written < sizeof(buffer) ? ty_cache_append_bytes(out, buffer, (size_t)written) : -1;
+        }
+        case TY_VALUE_FLOAT: {
+            char buffer[96];
+            int written = snprintf(buffer, sizeof(buffer), "F%a;", value->as.f);
+            return written > 0 && (size_t)written < sizeof(buffer) ? ty_cache_append_bytes(out, buffer, (size_t)written) : -1;
+        }
+        case TY_VALUE_STRING:
+            if (ty_cache_append_cstr(out, "S") != 0 || ty_cache_append_size(out, value->as.s->len) != 0 ||
+                ty_cache_append_cstr(out, ":") != 0) return -1;
+            return ty_cache_append_bytes(out, value->as.s->data, value->as.s->len);
+        case TY_VALUE_LIST:
+            if (ty_cache_append_cstr(out, "L") != 0 || ty_cache_append_size(out, value->as.list->len) != 0 ||
+                ty_cache_append_cstr(out, ";") != 0) return -1;
+            for (size_t i = 0; i < value->as.list->len; i++) {
+                if (ty_cache_encode_inner(&value->as.list->items[i], out) != 0) return -1;
+            }
+            return 0;
+        case TY_VALUE_DICT:
+        case TY_VALUE_AST_RECORD:
+            if (ty_cache_append_cstr(out, value->kind == TY_VALUE_AST_RECORD ? "A" : "D") != 0 ||
+                ty_cache_append_size(out, value->as.dict->len) != 0 || ty_cache_append_cstr(out, ";") != 0) return -1;
+            for (size_t i = 0; i < value->as.dict->len; i++) {
+                TyValue key = ty_string_value(ty_string_copy(value->as.dict->items[i].key.data, value->as.dict->items[i].key.len));
+                int rc = ty_cache_encode_inner(&key, out);
+                ty_value_free(&key);
+                if (rc != 0 || ty_cache_encode_inner(value->as.dict->items[i].value, out) != 0) return -1;
+            }
+            return 0;
+        default:
+            return -1;
+    }
+}
+
+int ty_cache_encode_value(const TyValue *value, TyString *out) {
+    if (!out) return -1;
+    *out = ty_string_copy("TYRION_AST_CACHE_V1\n", strlen("TYRION_AST_CACHE_V1\n"));
+    if (!out->data) return -1;
+    if (ty_cache_encode_inner(value, out) != 0) {
+        ty_string_free(out);
+        return -1;
+    }
+    return 0;
+}
+
+typedef struct TyCacheReader {
+    const char *data;
+    size_t len;
+    size_t pos;
+} TyCacheReader;
+
+static int ty_cache_reader_byte(TyCacheReader *reader, char expected) {
+    if (!reader || reader->pos >= reader->len || reader->data[reader->pos] != expected) return -1;
+    reader->pos++;
+    return 0;
+}
+
+static int ty_cache_reader_size(TyCacheReader *reader, size_t *out) {
+    if (!reader || !out || reader->pos >= reader->len) return -1;
+    size_t value = 0;
+    size_t start = reader->pos;
+    while (reader->pos < reader->len && reader->data[reader->pos] >= '0' && reader->data[reader->pos] <= '9') {
+        size_t digit = (size_t)(reader->data[reader->pos] - '0');
+        if (value > (SIZE_MAX - digit) / 10u) return -1;
+        value = value * 10u + digit;
+        reader->pos++;
+    }
+    if (reader->pos == start) return -1;
+    *out = value;
+    return 0;
+}
+
+static int ty_cache_decode_inner(TyCacheReader *reader, TyValue *out) {
+    if (!reader || !out || reader->pos >= reader->len) return -1;
+    char tag = reader->data[reader->pos++];
+    if (tag == 'N') {
+        if (ty_cache_reader_byte(reader, ';') != 0) return -1;
+        *out = ty_none();
+        return 0;
+    }
+    if (tag == 'B') {
+        if (reader->pos >= reader->len || (reader->data[reader->pos] != '0' && reader->data[reader->pos] != '1')) return -1;
+        bool value = reader->data[reader->pos++] == '1';
+        if (ty_cache_reader_byte(reader, ';') != 0) return -1;
+        *out = ty_bool(value);
+        return 0;
+    }
+    if (tag == 'I') {
+        size_t start = reader->pos;
+        while (reader->pos < reader->len && reader->data[reader->pos] != ';') reader->pos++;
+        if (reader->pos == start || reader->pos >= reader->len) return -1;
+        size_t count = reader->pos - start;
+        char buffer[64];
+        if (count >= sizeof(buffer)) return -1;
+        memcpy(buffer, reader->data + start, count);
+        buffer[count] = '\0';
+        char *end = NULL;
+        long long value = strtoll(buffer, &end, 10);
+        if (!end || *end != '\0' || ty_cache_reader_byte(reader, ';') != 0) return -1;
+        *out = ty_int((int64_t)value);
+        return 0;
+    }
+    if (tag == 'F') {
+        size_t start = reader->pos;
+        while (reader->pos < reader->len && reader->data[reader->pos] != ';') reader->pos++;
+        if (reader->pos == start || reader->pos >= reader->len) return -1;
+        size_t count = reader->pos - start;
+        char buffer[128];
+        if (count >= sizeof(buffer)) return -1;
+        memcpy(buffer, reader->data + start, count);
+        buffer[count] = '\0';
+        char *end = NULL;
+        double value = strtod(buffer, &end);
+        if (!end || *end != '\0' || ty_cache_reader_byte(reader, ';') != 0) return -1;
+        *out = ty_float(value);
+        return 0;
+    }
+    if (tag == 'S') {
+        size_t count = 0;
+        if (ty_cache_reader_size(reader, &count) != 0 || ty_cache_reader_byte(reader, ':') != 0 || count > reader->len - reader->pos) return -1;
+        *out = ty_string_value(ty_string_copy(reader->data + reader->pos, count));
+        reader->pos += count;
+        return out->as.s->data ? 0 : -1;
+    }
+    if (tag == 'L' || tag == 'D' || tag == 'A') {
+        size_t count = 0;
+        if (ty_cache_reader_size(reader, &count) != 0 || ty_cache_reader_byte(reader, ';') != 0) return -1;
+        *out = tag == 'L' ? ty_list() : (tag == 'A' ? ty_ast_record() : ty_dict());
+        for (size_t i = 0; i < count; i++) {
+            if (tag == 'L') {
+                TyValue item = ty_none();
+                if (ty_cache_decode_inner(reader, &item) != 0 || ty_list_append(out, item) != 0) {
+                    ty_value_free(&item); ty_value_free(out); return -1;
+                }
+            } else {
+                TyValue key = ty_none();
+                TyValue value = ty_none();
+                if (ty_cache_decode_inner(reader, &key) != 0 || key.kind != TY_VALUE_STRING ||
+                    ty_cache_decode_inner(reader, &value) != 0 || ty_dict_set(out, key.as.s->data, value) != 0) {
+                    ty_value_free(&key); ty_value_free(&value); ty_value_free(out); return -1;
+                }
+                ty_value_free(&key);
+            }
+        }
+        return 0;
+    }
+    return -1;
+}
+
+int ty_cache_decode_value(const TyString *text, TyValue *out) {
+    static const char header[] = "TYRION_AST_CACHE_V1\n";
+    if (!text || !out || text->len < sizeof(header) - 1u || memcmp(text->data, header, sizeof(header) - 1u) != 0) return -1;
+    TyCacheReader reader = {text->data, text->len, sizeof(header) - 1u};
+    if (ty_cache_decode_inner(&reader, out) != 0 || reader.pos != reader.len) {
+        ty_value_free(out);
+        return -1;
+    }
+    return 0;
+}
+
 void ty_string_free(TyString *s) {
     if (!s) return;
     free(s->data);
@@ -192,26 +383,51 @@ TyValue ty_float(double value) {
 
 TyValue ty_string_value(TyString value) {
     TyValue v = ty_none();
+    TyValueString *storage = (TyValueString *)calloc(1, sizeof(*storage));
+    if (!storage) {
+        ty_string_free(&value);
+        return v;
+    }
+    storage->refcount = 1;
+    storage->data = value.data;
+    storage->len = value.len;
     v.kind = TY_VALUE_STRING;
-    v.as.s = value;
+    v.as.s = storage;
     return v;
 }
 
 TyValue ty_list(void) {
     TyValue v = ty_none();
+    TyList *storage = (TyList *)calloc(1, sizeof(*storage));
+    if (!storage) return v;
+    storage->refcount = 1;
     v.kind = TY_VALUE_LIST;
+    v.as.list = storage;
+    return v;
+}
+
+TyValue ty_range(int64_t start, int64_t stop, int64_t step) {
+    TyValue v = ty_none();
+    v.kind = TY_VALUE_RANGE;
+    v.as.range.start = start;
+    v.as.range.stop = stop;
+    v.as.range.step = step;
     return v;
 }
 
 TyValue ty_dict(void) {
     TyValue v = ty_none();
+    TyDict *storage = (TyDict *)calloc(1, sizeof(*storage));
+    if (!storage) return v;
+    storage->refcount = 1;
     v.kind = TY_VALUE_DICT;
+    v.as.dict = storage;
     return v;
 }
 
 TyValue ty_ast_record(void) {
     TyValue value = ty_dict();
-    value.kind = TY_VALUE_AST_RECORD;
+    if (value.kind == TY_VALUE_DICT) value.kind = TY_VALUE_AST_RECORD;
     return value;
 }
 
@@ -233,6 +449,7 @@ static const TyAstSchema TY_AST_SCHEMAS[] = {
     {"call", "callee,args"}, {"method_call", "receiver,name,args"},
     {"attr", "receiver,name"}, {"index", "receiver,index"},
     {"slice", "receiver,start,stop"}, {"kwarg", "name,value"},
+    {"starred", "value"},
     {"lambda", "params,body"},
     {"comprehension", "out_kind,expr,key,value,target,iterable,condition"},
     {"assign", "target,name,value"}, {"unpack", "targets"},
@@ -243,7 +460,7 @@ static const TyAstSchema TY_AST_SCHEMAS[] = {
     {"try", "body,except_name,except_binding,except_body,finally_body"},
     {"break", ""}, {"continue", ""}, {"class", "name,body"},
     {"function", "name,params,body"},
-    {"parameter", "name,has_default,default"},
+    {"parameter", "name,vararg,has_default,default"},
     {"module", "name"}, {"import", "name"}, {"export", "name"},
     {"program", "items"},
 };
@@ -277,11 +494,11 @@ bool ty_ast_field_allowed(const TyValue *record, const char *field) {
     if (!record || record->kind != TY_VALUE_AST_RECORD || !field) return false;
     if (strcmp(field, "kind") == 0 || strcmp(field, "items") == 0) return true;
     const TyValue *kind = ty_dict_get_const(record, "kind");
-    if (!kind || kind->kind != TY_VALUE_STRING || !kind->as.s.data) return false;
-    if (kind->as.s.len == strlen("program") &&
-        memcmp(kind->as.s.data, "program", strlen("program")) == 0 &&
+    if (!kind || kind->kind != TY_VALUE_STRING || !kind->as.s->data) return false;
+    if (kind->as.s->len == strlen("program") &&
+        memcmp(kind->as.s->data, "program", strlen("program")) == 0 &&
         (strcmp(field, "@canonical") == 0 || strncmp(field, "@fn:", 4) == 0)) return true;
-    const TyAstSchema *schema = ty_ast_schema_find(kind->as.s.data, kind->as.s.len);
+    const TyAstSchema *schema = ty_ast_schema_find(kind->as.s->data, kind->as.s->len);
     return schema && comma_field_contains(schema->fields, field);
 }
 
@@ -444,7 +661,7 @@ int ty_writer_chunks(const TyValue *value, size_t chunk_size, TyValue *out) {
         size_t len = writer->bytes_written - offset;
         if (len > chunk_size) len = chunk_size;
         TyValue chunk = ty_string_value(ty_string_copy(writer->memory + offset, len));
-        if (!chunk.as.s.data || ty_list_append(&chunks, chunk) != 0) {
+        if (!chunk.as.s->data || ty_list_append(&chunks, chunk) != 0) {
             ty_value_free(&chunk);
             ty_value_free(&chunks);
             return -1;
@@ -495,19 +712,42 @@ TyExpr *ty_expr_clone(const TyExpr *expr) {
     return ty_expr_clone_internal(expr);
 }
 
+TyValue ty_value_retain(const TyValue *value) {
+    if (!value) return ty_none();
+    if (value->kind == TY_VALUE_STRING) {
+        if (!value->as.s || value->as.s->refcount == SIZE_MAX) return ty_none();
+        value->as.s->refcount++;
+        return *value;
+    }
+    if (value->kind == TY_VALUE_LIST) {
+        if (!value->as.list || value->as.list->refcount == SIZE_MAX) return ty_none();
+        value->as.list->refcount++;
+        TyValue out = *value;
+        return out;
+    }
+    if (value->kind == TY_VALUE_DICT || value->kind == TY_VALUE_AST_RECORD) {
+        if (!value->as.dict || value->as.dict->refcount == SIZE_MAX) return ty_none();
+        value->as.dict->refcount++;
+        TyValue out = *value;
+        return out;
+    }
+    return ty_value_clone(value);
+}
+
 TyValue ty_value_clone(const TyValue *value) {
     if (!value) return ty_none();
-    ty_runtime_stats_note_value_clone(value->kind, value->kind == TY_VALUE_STRING ? value->as.s.len : 0);
+    ty_runtime_stats_note_value_clone(value->kind, value->kind == TY_VALUE_STRING ? value->as.s->len : 0);
     switch (value->kind) {
         case TY_VALUE_NONE: return ty_none();
         case TY_VALUE_BOOL: return ty_bool(value->as.b);
         case TY_VALUE_INT: return ty_int(value->as.i);
         case TY_VALUE_FLOAT: return ty_float(value->as.f);
-        case TY_VALUE_STRING: return ty_string_value(ty_string_copy(value->as.s.data, value->as.s.len));
+        case TY_VALUE_STRING: return ty_string_value(ty_string_copy(value->as.s->data, value->as.s->len));
+        case TY_VALUE_RANGE: return ty_range(value->as.range.start, value->as.range.stop, value->as.range.step);
         case TY_VALUE_LIST: {
             TyValue out = ty_list();
-            for (size_t i = 0; i < value->as.list.len; i++) {
-                if (ty_list_append(&out, ty_value_clone(&value->as.list.items[i])) != 0) {
+            for (size_t i = 0; i < value->as.list->len; i++) {
+                if (ty_list_append(&out, ty_value_clone(&value->as.list->items[i])) != 0) {
                     ty_value_free(&out);
                     return ty_none();
                 }
@@ -517,8 +757,8 @@ TyValue ty_value_clone(const TyValue *value) {
         case TY_VALUE_DICT:
         case TY_VALUE_AST_RECORD: {
             TyValue out = value->kind == TY_VALUE_AST_RECORD ? ty_ast_record() : ty_dict();
-            for (size_t i = 0; i < value->as.dict.len; i++) {
-                if (ty_dict_set(&out, value->as.dict.items[i].key.data, ty_value_clone(value->as.dict.items[i].value)) != 0) {
+            for (size_t i = 0; i < value->as.dict->len; i++) {
+                if (ty_dict_set(&out, value->as.dict->items[i].key.data, ty_value_clone(value->as.dict->items[i].value)) != 0) {
                     ty_value_free(&out);
                     return ty_none();
                 }
@@ -548,7 +788,6 @@ TyValue ty_value_clone(const TyValue *value) {
             if (value->as.object) value->as.object->refcount++;
             {
                 TyValue out = *value;
-                out.borrowed = false;
                 return out;
             }
         case TY_VALUE_EXT: {
@@ -561,7 +800,6 @@ TyValue ty_value_clone(const TyValue *value) {
             if (value->as.writer && value->as.writer->refcount < SIZE_MAX) value->as.writer->refcount++;
             {
                 TyValue out = *value;
-                out.borrowed = false;
                 return out;
             }
         case TY_VALUE_AST_BUILDER:
@@ -570,7 +808,6 @@ TyValue ty_value_clone(const TyValue *value) {
             }
             {
                 TyValue out = *value;
-                out.borrowed = false;
                 return out;
             }
         case TY_VALUE_TOKEN_RECORD: {
@@ -590,6 +827,51 @@ TyValue ty_value_clone(const TyValue *value) {
     return ty_none();
 }
 
+/* Detaching a mutable aggregate only needs a new outer container.  Its child
+ * values retain their own copy-on-write ownership, so deep-cloning every
+ * nested string/list/dict here both defeats COW and makes one local mutation
+ * copy the compiler's large source-context strings.  Strings themselves are
+ * byte-mutable in the bootstrap representation and therefore still need an
+ * eager copy when they are the value being detached. */
+static TyValue ty_value_clone_for_write(const TyValue *value) {
+    if (!value) return ty_none();
+    ty_runtime_stats_note_value_clone(value->kind,
+                                      value->kind == TY_VALUE_STRING ? value->as.s->len : 0);
+    if (value->kind == TY_VALUE_STRING) {
+        return ty_string_value(ty_string_copy(value->as.s->data, value->as.s->len));
+    }
+    if (value->kind == TY_VALUE_LIST) {
+        TyValue out = ty_list();
+        for (size_t i = 0; i < value->as.list->len; i++) {
+            TyValue item = ty_value_retain(&value->as.list->items[i]);
+            if ((value->as.list->items[i].kind != TY_VALUE_NONE && item.kind == TY_VALUE_NONE) ||
+                ty_list_append(&out, item) != 0) {
+                ty_value_free(&item);
+                ty_value_free(&out);
+                return ty_none();
+            }
+        }
+        return out;
+    }
+    if (value->kind == TY_VALUE_DICT || value->kind == TY_VALUE_AST_RECORD) {
+        TyValue out = value->kind == TY_VALUE_AST_RECORD ? ty_ast_record() : ty_dict();
+        for (size_t i = 0; i < value->as.dict->len; i++) {
+            TyValue item = ty_value_retain(value->as.dict->items[i].value);
+            if (value->as.dict->items[i].value->kind != TY_VALUE_NONE && item.kind == TY_VALUE_NONE) {
+                ty_value_free(&out);
+                return ty_none();
+            }
+            /* ty_dict_set consumes `item` on both success and failure. */
+            if (ty_dict_set(&out, value->as.dict->items[i].key.data, item) != 0) {
+                ty_value_free(&out);
+                return ty_none();
+            }
+        }
+        return out;
+    }
+    return ty_value_clone(value);
+}
+
 void ty_value_init(TyValue *value) {
     if (value) *value = ty_none();
 }
@@ -605,7 +887,6 @@ int ty_value_copy(TyValue *dst, const TyValue *src) {
 
 int ty_value_move(TyValue *dst, TyValue *src) {
     if (!dst || !src || dst == src) return dst == src ? 0 : -1;
-    if (ty_value_detach(src) != 0) return -1;
     ty_value_free(dst);
     *dst = *src;
     *src = ty_none();
@@ -616,36 +897,40 @@ void ty_value_release(TyValue *value) {
     ty_value_free(value);
 }
 
-int ty_value_detach(TyValue *value) {
-    if (!value || !value->borrowed) return 0;
-    TyValue detached = ty_value_clone(value);
-    if (value->kind != TY_VALUE_NONE && detached.kind == TY_VALUE_NONE) return -1;
-    *value = detached;
-    return 0;
-}
-
 void ty_value_free(TyValue *value) {
     if (!value) return;
-    if (value->borrowed) {
-        *value = ty_none();
-        return;
-    }
     if (value->kind == TY_VALUE_STRING) {
-        ty_string_free(&value->as.s);
+        TyValueString *storage = value->as.s;
+        if (storage && storage->refcount > 0) storage->refcount--;
+        if (storage && storage->refcount == 0) {
+            free(storage->data);
+            free(storage);
+        }
     } else if (value->kind == TY_VALUE_LIST) {
-        for (size_t i = 0; i < value->as.list.len; i++) {
-            ty_value_free(&value->as.list.items[i]);
-        }
-        free(value->as.list.items);
-    } else if (value->kind == TY_VALUE_DICT || value->kind == TY_VALUE_AST_RECORD) {
-        for (size_t i = 0; i < value->as.dict.len; i++) {
-            ty_string_free(&value->as.dict.items[i].key);
-            if (value->as.dict.items[i].value) {
-                ty_value_free(value->as.dict.items[i].value);
-                free(value->as.dict.items[i].value);
+        TyList *storage = value->as.list;
+        if (storage && storage->refcount > 0) storage->refcount--;
+        if (storage && storage->refcount == 0) {
+            for (size_t i = 0; i < storage->len; i++) {
+                ty_value_free(&storage->items[i]);
             }
+            free(storage->items);
+            free(storage);
         }
-        free(value->as.dict.items);
+    } else if (value->kind == TY_VALUE_DICT || value->kind == TY_VALUE_AST_RECORD) {
+        TyDict *storage = value->as.dict;
+        if (storage && storage->refcount > 0) storage->refcount--;
+        if (storage && storage->refcount == 0) {
+            for (size_t i = 0; i < storage->len; i++) {
+                ty_string_free(&storage->items[i].key);
+                if (storage->items[i].value) {
+                    ty_value_free(storage->items[i].value);
+                    free(storage->items[i].value);
+                }
+            }
+            free(storage->index_slots);
+            free(storage->items);
+            free(storage);
+        }
     } else if (value->kind == TY_VALUE_FILE) {
         if (value->as.file.stream) {
             if (value->as.file.stream->refcount > 0) value->as.file.stream->refcount--;
@@ -708,16 +993,17 @@ bool ty_value_truthy(const TyValue *value) {
         case TY_VALUE_BOOL: return value->as.b;
         case TY_VALUE_INT: return value->as.i != 0;
         case TY_VALUE_FLOAT: return value->as.f != 0.0;
-        case TY_VALUE_STRING: return value->as.s.len != 0;
-        case TY_VALUE_LIST: return value->as.list.len != 0;
-        case TY_VALUE_DICT: return value->as.dict.len != 0;
+        case TY_VALUE_STRING: return value->as.s->len != 0;
+        case TY_VALUE_LIST: return value->as.list->len != 0;
+        case TY_VALUE_RANGE: return (value->as.range.step > 0 && value->as.range.start < value->as.range.stop) || (value->as.range.step < 0 && value->as.range.start > value->as.range.stop);
+        case TY_VALUE_DICT: return value->as.dict->len != 0;
         case TY_VALUE_FILE: return value->as.file.path.len != 0;
         case TY_VALUE_LAMBDA: return true;
         case TY_VALUE_OBJECT: return value->as.object != NULL;
         case TY_VALUE_EXT: return value->as.ext != NULL;
         case TY_VALUE_WRITER: return value->as.writer != NULL && !value->as.writer->failed;
         case TY_VALUE_TOKEN_RECORD: return true;
-        case TY_VALUE_AST_RECORD: return value->as.dict.len != 0;
+        case TY_VALUE_AST_RECORD: return value->as.dict->len != 0;
         case TY_VALUE_AST_BUILDER: return value->as.ast_builder != NULL;
     }
     return false;
@@ -745,8 +1031,8 @@ static TyValue *ty_ast_builder_lane(TyValue *value, int64_t lane) {
 
 int64_t ty_ast_builder_len(const TyValue *value, int64_t lane) {
     TyValue *slot = ty_ast_builder_lane((TyValue *)value, lane);
-    if (!slot || slot->kind != TY_VALUE_LIST || slot->as.list.len > INT64_MAX) return -1;
-    return (int64_t)slot->as.list.len;
+    if (!slot || slot->kind != TY_VALUE_LIST || slot->as.list->len > INT64_MAX) return -1;
+    return (int64_t)slot->as.list->len;
 }
 
 int ty_ast_builder_append(TyValue *value, int64_t lane, TyValue *item) {
@@ -764,12 +1050,10 @@ int ty_ast_builder_append(TyValue *value, int64_t lane, TyValue *item) {
 TyValue ty_ast_builder_get(const TyValue *value, int64_t lane, int64_t index) {
     TyValue *slot = ty_ast_builder_lane((TyValue *)value, lane);
     if (!slot || slot->kind != TY_VALUE_LIST || index < 0 ||
-        (uint64_t)index >= slot->as.list.len) {
+        (uint64_t)index >= slot->as.list->len) {
         return ty_none();
     }
-    TyValue out = slot->as.list.items[(size_t)index];
-    out.borrowed = true;
-    return out;
+    return ty_value_retain(&slot->as.list->items[(size_t)index]);
 }
 
 TyValue ty_ast_builder_finish(TyValue *value) {
@@ -781,12 +1065,12 @@ TyValue ty_ast_builder_finish(TyValue *value) {
         builder->lanes[1].kind != TY_VALUE_LIST) return ty_none();
 
     TyValue result = ty_list();
-    result.as.list.items = (TyValue *)calloc(2, sizeof(TyValue));
-    if (!result.as.list.items) return ty_none();
-    result.as.list.len = 2;
-    result.as.list.cap = 2;
-    result.as.list.items[0] = builder->lanes[0];
-    result.as.list.items[1] = builder->lanes[1];
+    result.as.list->items = (TyValue *)calloc(2, sizeof(TyValue));
+    if (!result.as.list->items) return ty_none();
+    result.as.list->len = 2;
+    result.as.list->cap = 2;
+    result.as.list->items[0] = builder->lanes[0];
+    result.as.list->items[1] = builder->lanes[1];
     builder->lanes[0] = ty_list();
     builder->lanes[1] = ty_list();
     return result;
@@ -795,7 +1079,7 @@ TyValue ty_ast_builder_finish(TyValue *value) {
 int64_t ty_ast_builder_token_count(const TyValue *value) {
     if (!value) return -1;
     if (value->kind == TY_VALUE_LIST) {
-        return value->as.list.len <= INT64_MAX ? (int64_t)value->as.list.len : -1;
+        return value->as.list->len <= INT64_MAX ? (int64_t)value->as.list->len : -1;
     }
     if (value->kind != TY_VALUE_AST_BUILDER || !value->as.ast_builder ||
         value->as.ast_builder->token_len > INT64_MAX) {
@@ -816,8 +1100,8 @@ int ty_ast_builder_token_append(
         return -1;
     }
     if (kind->kind != TY_VALUE_STRING || text->kind != TY_VALUE_STRING) return -1;
-    TyString kind_text = ty_string_copy(kind->as.s.data, kind->as.s.len);
-    TyString token_text = ty_string_copy(text->as.s.data, text->as.s.len);
+    TyString kind_text = ty_string_copy(kind->as.s->data, kind->as.s->len);
+    TyString token_text = ty_string_copy(text->as.s->data, text->as.s->len);
     if (!kind_text.data || !token_text.data) {
         ty_string_free(&kind_text);
         ty_string_free(&token_text);
@@ -859,18 +1143,14 @@ TyValue ty_ast_builder_token_field(
 ) {
     if (!value || index < 0 || !field) return ty_none();
     if (value->kind == TY_VALUE_LIST) {
-        if ((uint64_t)index >= value->as.list.len) return ty_none();
-        const TyValue *item = &value->as.list.items[(size_t)index];
+        if ((uint64_t)index >= value->as.list->len) return ty_none();
+        const TyValue *item = &value->as.list->items[(size_t)index];
         if (item->kind == TY_VALUE_TOKEN_RECORD) {
             if (strcmp(field, "kind") == 0) {
-                TyValue out = ty_string_value(item->as.token.kind);
-                out.borrowed = true;
-                return out;
+                return ty_string_value(ty_string_copy(item->as.token.kind.data, item->as.token.kind.len));
             }
             if (strcmp(field, "text") == 0) {
-                TyValue out = ty_string_value(item->as.token.text);
-                out.borrowed = true;
-                return out;
+                return ty_string_value(ty_string_copy(item->as.token.text.data, item->as.token.text.len));
             }
             if (strcmp(field, "line") == 0) return ty_int(item->as.token.line);
             if (strcmp(field, "column") == 0) return ty_int(item->as.token.column);
@@ -879,9 +1159,7 @@ TyValue ty_ast_builder_token_field(
         if (item->kind == TY_VALUE_DICT || item->kind == TY_VALUE_AST_RECORD) {
             const TyValue *found = ty_dict_get_const(item, field);
             if (!found) return ty_none();
-            TyValue out = *found;
-            out.borrowed = true;
-            return out;
+            return ty_value_retain(found);
         }
         return ty_none();
     }
@@ -892,51 +1170,128 @@ TyValue ty_ast_builder_token_field(
     const TyTokenRecordValue *record =
         &value->as.ast_builder->tokens[(size_t)index];
     if (strcmp(field, "kind") == 0) {
-        TyValue out = ty_string_value(record->kind);
-        out.borrowed = true;
-        return out;
+        return ty_string_value(ty_string_copy(record->kind.data, record->kind.len));
     }
     if (strcmp(field, "text") == 0) {
-        TyValue out = ty_string_value(record->text);
-        out.borrowed = true;
-        return out;
+        return ty_string_value(ty_string_copy(record->text.data, record->text.len));
     }
     if (strcmp(field, "line") == 0) return ty_int(record->line);
     if (strcmp(field, "column") == 0) return ty_int(record->column);
     return ty_none();
 }
 
+int ty_value_make_unique(TyValue *value) {
+    if (!value) return -1;
+    size_t refcount = 1;
+    if (value->kind == TY_VALUE_STRING) {
+        if (!value->as.s) return -1;
+        refcount = value->as.s->refcount;
+    } else if (value->kind == TY_VALUE_LIST) {
+        if (!value->as.list) return -1;
+        refcount = value->as.list->refcount;
+    } else if (value->kind == TY_VALUE_DICT || value->kind == TY_VALUE_AST_RECORD) {
+        if (!value->as.dict) return -1;
+        refcount = value->as.dict->refcount;
+    } else {
+        return 0;
+    }
+    if (refcount == 1) return 0;
+    TyValue detached = ty_value_clone_for_write(value);
+    if (detached.kind != value->kind) return -1;
+    ty_value_free(value);
+    *value = detached;
+    return 0;
+}
+
 int ty_list_append(TyValue *list, TyValue item) {
     if (!list || list->kind != TY_VALUE_LIST) return -1;
-    if (ty_value_detach(&item) != 0) return -1;
-    if (list->as.list.len == list->as.list.cap) {
-        size_t next = list->as.list.cap == 0 ? 8 : list->as.list.cap * 2;
-        TyValue *items = (TyValue *)realloc(list->as.list.items, next * sizeof(TyValue));
+    if (ty_value_make_unique(list) != 0) return -1;
+    if (list->as.list->len == list->as.list->cap) {
+        size_t next = list->as.list->cap == 0 ? 8 : list->as.list->cap * 2;
+        TyValue *items = (TyValue *)realloc(list->as.list->items, next * sizeof(TyValue));
         if (!items) return -1;
-        list->as.list.items = items;
-        list->as.list.cap = next;
+        list->as.list->items = items;
+        list->as.list->cap = next;
     }
-    list->as.list.items[list->as.list.len++] = item;
+    list->as.list->items[list->as.list->len++] = item;
     return 0;
 }
 
 int ty_list_remove_at(TyValue *list, size_t idx, TyValue *removed) {
-    if (!list || list->kind != TY_VALUE_LIST || idx >= list->as.list.len) return -1;
-    if (removed) *removed = list->as.list.items[idx];
-    else ty_value_free(&list->as.list.items[idx]);
-    for (size_t i = idx + 1; i < list->as.list.len; i++) {
-        list->as.list.items[i - 1] = list->as.list.items[i];
+    if (!list || list->kind != TY_VALUE_LIST || idx >= list->as.list->len) return -1;
+    if (ty_value_make_unique(list) != 0) return -1;
+    if (removed) *removed = list->as.list->items[idx];
+    else ty_value_free(&list->as.list->items[idx]);
+    for (size_t i = idx + 1; i < list->as.list->len; i++) {
+        list->as.list->items[i - 1] = list->as.list->items[i];
     }
-    list->as.list.len--;
-    if (list->as.list.len < list->as.list.cap) list->as.list.items[list->as.list.len] = ty_none();
+    list->as.list->len--;
+    if (list->as.list->len < list->as.list->cap) list->as.list->items[list->as.list->len] = ty_none();
     return 0;
+}
+
+static uint64_t ty_dict_key_hash(const char *data, size_t len) {
+    uint64_t hash = UINT64_C(1469598103934665603);
+    for (size_t i = 0; i < len; i++) {
+        hash ^= (unsigned char)data[i];
+        hash *= UINT64_C(1099511628211);
+    }
+    return hash;
+}
+
+static bool ty_dict_rebuild_index(TyDict *storage, size_t required_len) {
+    if (!storage) return false;
+    size_t cap = 8;
+    while (cap < required_len) {
+        if (cap > SIZE_MAX / 2) return false;
+        cap *= 2;
+    }
+    size_t *slots = (size_t *)calloc(cap, sizeof(size_t));
+    if (!slots) return false;
+    for (size_t i = 0; i < storage->len; i++) {
+        TyString *key = &storage->items[i].key;
+        size_t slot = (size_t)(ty_dict_key_hash(key->data, key->len) & (uint64_t)(cap - 1));
+        while (slots[slot] != 0) slot = (slot + 1) & (cap - 1);
+        slots[slot] = i + 1;
+    }
+    free(storage->index_slots);
+    storage->index_slots = slots;
+    storage->index_cap = cap;
+    return true;
+}
+
+static bool ty_dict_index_insert(TyDict *storage, size_t item_index) {
+    if (!storage || item_index >= storage->len) return false;
+    /* Keep at least one empty slot and grow before probe chains become dense. */
+    if (storage->index_cap == 0 || (storage->len + 1) * 10 >= storage->index_cap * 7) {
+        if (!ty_dict_rebuild_index(storage, storage->len * 2 + 1)) return false;
+    }
+    TyString *key = &storage->items[item_index].key;
+    size_t slot = (size_t)(ty_dict_key_hash(key->data, key->len) & (uint64_t)(storage->index_cap - 1));
+    while (storage->index_slots[slot] != 0) slot = (slot + 1) & (storage->index_cap - 1);
+    storage->index_slots[slot] = item_index + 1;
+    return true;
 }
 
 static bool ty_dict_find_index(const TyValue *dict, const char *key, size_t *out) {
     if (!dict || (dict->kind != TY_VALUE_DICT && dict->kind != TY_VALUE_AST_RECORD) || !key || !out) return false;
     size_t key_len = strlen(key);
-    for (size_t i = 0; i < dict->as.dict.len; i++) {
-        if (dict->as.dict.items[i].key.len == key_len && memcmp(dict->as.dict.items[i].key.data, key, key_len) == 0) {
+    TyDict *storage = dict->as.dict;
+    if (storage->index_slots && storage->index_cap != 0) {
+        size_t slot = (size_t)(ty_dict_key_hash(key, key_len) & (uint64_t)(storage->index_cap - 1));
+        while (storage->index_slots[slot] != 0) {
+            size_t item_index = storage->index_slots[slot] - 1;
+            if (item_index < storage->len && storage->items[item_index].key.len == key_len &&
+                memcmp(storage->items[item_index].key.data, key, key_len) == 0) {
+                *out = item_index;
+                return true;
+            }
+            slot = (slot + 1) & (storage->index_cap - 1);
+        }
+        return false;
+    }
+    for (size_t i = 0; i < storage->len; i++) {
+        if (storage->items[i].key.len == key_len && memcmp(storage->items[i].key.data, key, key_len) == 0) {
             *out = i;
             return true;
         }
@@ -949,10 +1304,14 @@ int ty_dict_set(TyValue *dict, const char *key, TyValue value) {
         ty_value_free(&value);
         return -1;
     }
+    if (ty_value_make_unique(dict) != 0) {
+        ty_value_free(&value);
+        return -1;
+    }
     if (dict->kind == TY_VALUE_AST_RECORD) {
         if (strcmp(key, "kind") == 0) {
-            if (value.kind != TY_VALUE_STRING || !value.as.s.data ||
-                !ty_ast_kind_known(value.as.s.data, value.as.s.len)) {
+            if (value.kind != TY_VALUE_STRING || !value.as.s->data ||
+                !ty_ast_kind_known(value.as.s->data, value.as.s->len)) {
                 ty_value_free(&value);
                 return -1;
             }
@@ -961,45 +1320,47 @@ int ty_dict_set(TyValue *dict, const char *key, TyValue value) {
             return -1;
         }
     }
-    if (ty_value_detach(&value) != 0) return -1;
     size_t idx = 0;
     if (ty_dict_find_index(dict, key, &idx)) {
-        ty_value_free(dict->as.dict.items[idx].value);
-        *dict->as.dict.items[idx].value = value;
+        ty_value_free(dict->as.dict->items[idx].value);
+        *dict->as.dict->items[idx].value = value;
         return 0;
     }
-    if (dict->as.dict.len == dict->as.dict.cap) {
-        size_t next = dict->as.dict.cap == 0 ? 8 : dict->as.dict.cap * 2;
-        TyDictEntry *items = (TyDictEntry *)realloc(dict->as.dict.items, next * sizeof(TyDictEntry));
+    if (dict->as.dict->len == dict->as.dict->cap) {
+        size_t next = dict->as.dict->cap == 0 ? 8 : dict->as.dict->cap * 2;
+        TyDictEntry *items = (TyDictEntry *)realloc(dict->as.dict->items, next * sizeof(TyDictEntry));
         if (!items) {
             ty_value_free(&value);
             return -1;
         }
-        dict->as.dict.items = items;
-        dict->as.dict.cap = next;
+        dict->as.dict->items = items;
+        dict->as.dict->cap = next;
     }
-    TyDictEntry *entry = &dict->as.dict.items[dict->as.dict.len++];
+    TyDictEntry *entry = &dict->as.dict->items[dict->as.dict->len++];
     entry->key = ty_string_from_cstr(key);
     entry->value = (TyValue *)malloc(sizeof(TyValue));
     if (!entry->key.data || !entry->value) {
         if (entry->key.data) ty_string_free(&entry->key);
         free(entry->value);
-        dict->as.dict.len--;
+        dict->as.dict->len--;
         ty_value_free(&value);
         return -1;
     }
     *entry->value = value;
+    /* An index allocation failure is not a semantic failure: the ordered
+     * storage remains authoritative and lookup safely falls back to scanning. */
+    (void)ty_dict_index_insert(dict->as.dict, dict->as.dict->len - 1);
     return 0;
 }
 
 TyValue *ty_dict_get(TyValue *dict, const char *key) {
     size_t idx = 0;
-    return ty_dict_find_index(dict, key, &idx) ? dict->as.dict.items[idx].value : NULL;
+    return ty_dict_find_index(dict, key, &idx) ? dict->as.dict->items[idx].value : NULL;
 }
 
 const TyValue *ty_dict_get_const(const TyValue *dict, const char *key) {
     size_t idx = 0;
-    return ty_dict_find_index(dict, key, &idx) ? dict->as.dict.items[idx].value : NULL;
+    return ty_dict_find_index(dict, key, &idx) ? dict->as.dict->items[idx].value : NULL;
 }
 
 int ty_object_attr_set(TyValue *object, const char *name, TyValue value) {
@@ -1028,6 +1389,20 @@ void ty_env_init(TyEnv *env) {
 static bool ty_env_find_index(const TyEnv *env, const char *name, size_t *out) {
     if (!env || !name || !out) return false;
     size_t name_len = strlen(name);
+    if (env->index_slots && env->index_cap != 0) {
+        size_t slot = (size_t)(ty_dict_key_hash(name, name_len) & (uint64_t)(env->index_cap - 1));
+        while (env->index_slots[slot] != 0) {
+            size_t item_index = env->index_slots[slot] - 1;
+            if (item_index < env->len &&
+                env->items[item_index].name.len == name_len &&
+                memcmp(env->items[item_index].name.data, name, name_len) == 0) {
+                *out = item_index;
+                return true;
+            }
+            slot = (slot + 1) & (env->index_cap - 1);
+        }
+        return false;
+    }
     for (size_t i = 0; i < env->len; i++) {
         if (env->items[i].name.len == name_len && memcmp(env->items[i].name.data, name, name_len) == 0) {
             *out = i;
@@ -1037,13 +1412,48 @@ static bool ty_env_find_index(const TyEnv *env, const char *name, size_t *out) {
     return false;
 }
 
+static bool ty_env_rebuild_index(TyEnv *env, size_t required_len) {
+    if (!env) return false;
+    size_t cap = 8;
+    while (cap < required_len) {
+        if (cap > SIZE_MAX / 2) return false;
+        cap *= 2;
+    }
+    size_t *slots = (size_t *)calloc(cap, sizeof(size_t));
+    if (!slots) return false;
+    for (size_t i = 0; i < env->len; i++) {
+        TyString *name = &env->items[i].name;
+        size_t slot = (size_t)(ty_dict_key_hash(name->data, name->len) & (uint64_t)(cap - 1));
+        while (slots[slot] != 0) slot = (slot + 1) & (cap - 1);
+        slots[slot] = i + 1;
+    }
+    free(env->index_slots);
+    env->index_slots = slots;
+    env->index_cap = cap;
+    return true;
+}
+
+static bool ty_env_index_insert(TyEnv *env, size_t item_index) {
+    if (!env || item_index >= env->len) return false;
+    if (env->index_cap == 0 || env->len * 10 >= env->index_cap * 7) {
+        if (!ty_env_rebuild_index(env, env->len * 2 + 1)) return false;
+        return true;
+    }
+    TyString *name = &env->items[item_index].name;
+    size_t slot = (size_t)(ty_dict_key_hash(name->data, name->len) & (uint64_t)(env->index_cap - 1));
+    while (env->index_slots[slot] != 0) slot = (slot + 1) & (env->index_cap - 1);
+    env->index_slots[slot] = item_index + 1;
+    return true;
+}
+
 void ty_env_free(TyEnv *env) {
     if (!env) return;
     for (size_t i = 0; i < env->len; i++) {
         ty_string_free(&env->items[i].name);
-        if (env->items[i].owns_value) ty_value_free(&env->items[i].value);
+        ty_value_free(&env->items[i].value);
     }
     free(env->items);
+    free(env->index_slots);
     memset(env, 0, sizeof(*env));
 }
 
@@ -1052,16 +1462,10 @@ int ty_env_set(TyEnv *env, const char *name, TyValue value) {
         ty_value_free(&value);
         return -1;
     }
-    if (value.borrowed) {
-        TyValue detached = ty_value_clone(&value);
-        if (value.kind != TY_VALUE_NONE && detached.kind == TY_VALUE_NONE) return -1;
-        value = detached;
-    }
     size_t idx = 0;
     if (ty_env_find_index(env, name, &idx)) {
-        if (env->items[idx].owns_value) ty_value_free(&env->items[idx].value);
+        ty_value_free(&env->items[idx].value);
         env->items[idx].value = value;
-        env->items[idx].owns_value = true;
         return 0;
     }
     if (env->len == env->cap) {
@@ -1082,51 +1486,16 @@ int ty_env_set(TyEnv *env, const char *name, TyValue value) {
         return -1;
     }
     binding->value = value;
-    binding->owns_value = true;
-    return 0;
-}
-
-int ty_env_set_borrowed(TyEnv *env, const char *name, const TyValue *value) {
-    if (!env || !name || !value) return -1;
-    size_t idx = 0;
-    if (ty_env_find_index(env, name, &idx)) {
-        TyBinding *binding = &env->items[idx];
-        if (binding->owns_value) ty_value_free(&binding->value);
-        binding->value = *value;
-        binding->value.borrowed = true;
-        binding->owns_value = false;
-        return 0;
-    }
-    if (env->len == env->cap) {
-        size_t next = env->cap == 0 ? 32 : env->cap * 2;
-        TyBinding *items = (TyBinding *)realloc(env->items, next * sizeof(TyBinding));
-        if (!items) return -1;
-        env->items = items;
-        env->cap = next;
-    }
-    TyBinding *binding = &env->items[env->len++];
-    binding->name = ty_string_from_cstr(name);
-    if (!binding->name.data) {
-        env->len--;
-        return -1;
-    }
-    binding->value = *value;
-    binding->value.borrowed = true;
-    binding->owns_value = false;
+    /* The ordered binding array is sufficient for correct evaluation, so an
+     * index allocation failure only loses the accelerator, not the binding. */
+    (void)ty_env_index_insert(env, env->len - 1);
     return 0;
 }
 
 TyValue *ty_env_get(TyEnv *env, const char *name) {
     size_t idx = 0;
     if (!ty_env_find_index(env, name, &idx)) return NULL;
-    TyBinding *binding = &env->items[idx];
-    if (!binding->owns_value) {
-        TyValue detached = ty_value_clone(&binding->value);
-        if (binding->value.kind != TY_VALUE_NONE && detached.kind == TY_VALUE_NONE) return NULL;
-        binding->value = detached;
-        binding->owns_value = true;
-    }
-    return &binding->value;
+    return &env->items[idx].value;
 }
 
 const TyValue *ty_env_get_const(const TyEnv *env, const char *name) {
@@ -1138,12 +1507,14 @@ void ty_frame_init(TyFrame *frame, TyEnv *globals) {
     if (!frame) return;
     ty_env_init(&frame->locals);
     frame->globals = globals;
+    frame->context = NULL;
 }
 
 void ty_frame_free(TyFrame *frame) {
     if (!frame) return;
     ty_env_free(&frame->locals);
     frame->globals = NULL;
+    frame->context = NULL;
 }
 
 int ty_frame_set_local(TyFrame *frame, const char *name, TyValue value) {
@@ -1152,11 +1523,6 @@ int ty_frame_set_local(TyFrame *frame, const char *name, TyValue value) {
         return -1;
     }
     return ty_env_set(&frame->locals, name, value);
-}
-
-int ty_frame_set_local_borrowed(TyFrame *frame, const char *name, const TyValue *value) {
-    if (!frame) return -1;
-    return ty_env_set_borrowed(&frame->locals, name, value);
 }
 
 int ty_frame_set_global(TyFrame *frame, const char *name, TyValue value) {
@@ -1198,15 +1564,111 @@ int ty_runtime_selftest(void) {
     const TyValue *global_shared = ty_env_get_const(&globals, "shared");
     if (!global_shared || global_shared->kind != TY_VALUE_INT || global_shared->as.i != 41) ok = 0;
 
+    /* Compiler frames repeatedly resolve a large global helper set.  Verify
+     * that the private environment index survives growth and replacement while
+     * the ordered binding array remains the semantic owner. */
+    TyEnv indexed_env;
+    ty_env_init(&indexed_env);
+    for (size_t i = 0; i < 4096; i++) {
+        char name[32];
+        snprintf(name, sizeof(name), "binding-%zu", i);
+        if (ty_env_set(&indexed_env, name, ty_int((int64_t)i)) != 0) {
+            ok = 0;
+            break;
+        }
+    }
+    const TyValue *indexed_env_first = ty_env_get_const(&indexed_env, "binding-0");
+    const TyValue *indexed_env_last = ty_env_get_const(&indexed_env, "binding-4095");
+    if (!indexed_env.index_slots || indexed_env.index_cap == 0 || indexed_env.len != 4096 ||
+        !indexed_env_first || indexed_env_first->kind != TY_VALUE_INT || indexed_env_first->as.i != 0 ||
+        !indexed_env_last || indexed_env_last->kind != TY_VALUE_INT || indexed_env_last->as.i != 4095 ||
+        ty_env_set(&indexed_env, "binding-4095", ty_int(-1)) != 0 ||
+        indexed_env.len != 4096 ||
+        !ty_env_get_const(&indexed_env, "binding-4095") ||
+        ty_env_get_const(&indexed_env, "binding-4095")->as.i != -1) {
+        ok = 0;
+    }
+    ty_env_free(&indexed_env);
+
     TyValue list = ty_list();
     if (ty_list_append(&list, ty_string_value(ty_string_from_cstr("a"))) != 0) ok = 0;
     if (ty_frame_set_local(&frame, "items", list) != 0) ok = 0;
     const TyValue *items = ty_frame_lookup_const(&frame, "items");
-    if (!items || items->kind != TY_VALUE_LIST || items->as.list.len != 1) ok = 0;
+    if (!items || items->kind != TY_VALUE_LIST || items->as.list->len != 1) ok = 0;
 
     TyValue copy = ty_value_clone(items);
-    if (copy.kind != TY_VALUE_LIST || copy.as.list.len != 1) ok = 0;
+    if (copy.kind != TY_VALUE_LIST || copy.as.list->len != 1) ok = 0;
     ty_value_free(&copy);
+
+    TyValue generic_record = ty_dict();
+    TyString generic_encoded = {0};
+    TyValue generic_decoded = ty_none();
+    if (ty_dict_set(&generic_record, "kind", ty_string_value(ty_string_from_cstr("native-ir-function"))) != 0 ||
+        ty_dict_set(&generic_record, "blocks", ty_list()) != 0 ||
+        ty_cache_encode_value(&generic_record, &generic_encoded) != 0 ||
+        ty_cache_decode_value(&generic_encoded, &generic_decoded) != 0 ||
+        generic_decoded.kind != TY_VALUE_DICT ||
+        !ty_dict_get_const(&generic_decoded, "blocks")) {
+        ok = 0;
+    }
+    ty_string_free(&generic_encoded);
+    ty_value_free(&generic_decoded);
+    ty_value_free(&generic_record);
+
+    /* The compiler's large dataflow tables exercise many keyed lookups. Keep
+     * the public ordered-dictionary behavior while proving the private index
+     * is populated, survives growth, and returns both early and late keys. */
+    TyValue indexed_record = ty_dict();
+    for (size_t i = 0; i < 4096; i++) {
+        char key[32];
+        snprintf(key, sizeof(key), "slot-%zu", i);
+        if (ty_dict_set(&indexed_record, key, ty_int((int64_t)i)) != 0) {
+            ok = 0;
+            break;
+        }
+    }
+    const TyValue *indexed_first = ty_dict_get_const(&indexed_record, "slot-0");
+    const TyValue *indexed_last = ty_dict_get_const(&indexed_record, "slot-4095");
+    if (!indexed_record.as.dict || !indexed_record.as.dict->index_slots ||
+        indexed_record.as.dict->index_cap == 0 || indexed_record.as.dict->len != 4096 ||
+        !indexed_first || indexed_first->kind != TY_VALUE_INT || indexed_first->as.i != 0 ||
+        !indexed_last || indexed_last->kind != TY_VALUE_INT || indexed_last->as.i != 4095) {
+        ok = 0;
+    }
+    /* Copy-on-write must rebuild the private index with the detached ordered
+     * storage.  Mutating a large indexed alias is the case the sparse Native
+     * IR verifier relies on: its facts share until one path changes them. */
+    TyValue indexed_alias = ty_value_retain(&indexed_record);
+    if (indexed_alias.kind != TY_VALUE_DICT ||
+        ty_dict_set(&indexed_alias, "slot-4095", ty_int(-1)) != 0 ||
+        ty_dict_set(&indexed_alias, "slot-detached", ty_int(77)) != 0 ||
+        indexed_record.as.dict == indexed_alias.as.dict ||
+        !indexed_alias.as.dict || !indexed_alias.as.dict->index_slots ||
+        !ty_dict_get_const(&indexed_record, "slot-4095") ||
+        ty_dict_get_const(&indexed_record, "slot-4095")->as.i != 4095 ||
+        ty_dict_get_const(&indexed_record, "slot-detached") != NULL ||
+        !ty_dict_get_const(&indexed_alias, "slot-4095") ||
+        ty_dict_get_const(&indexed_alias, "slot-4095")->as.i != -1 ||
+        !ty_dict_get_const(&indexed_alias, "slot-detached") ||
+        ty_dict_get_const(&indexed_alias, "slot-detached")->as.i != 77) {
+        ok = 0;
+    }
+    ty_value_free(&indexed_alias);
+    ty_value_free(&indexed_record);
+
+    TyValue semantic_record = ty_ast_record();
+    TyString semantic_encoded = {0};
+    TyValue semantic_decoded = ty_none();
+    if (ty_dict_set(&semantic_record, "kind", ty_string_value(ty_string_from_cstr("program"))) != 0 ||
+        ty_dict_set(&semantic_record, "items", ty_list()) != 0 ||
+        ty_cache_encode_value(&semantic_record, &semantic_encoded) != 0 ||
+        ty_cache_decode_value(&semantic_encoded, &semantic_decoded) != 0 ||
+        semantic_decoded.kind != TY_VALUE_AST_RECORD) {
+        ok = 0;
+    }
+    ty_string_free(&semantic_encoded);
+    ty_value_free(&semantic_decoded);
+    ty_value_free(&semantic_record);
 
     TyValue owned_source = ty_string_value(ty_string_from_cstr("owned"));
     TyValue owned_copy;
@@ -1214,12 +1676,68 @@ int ty_runtime_selftest(void) {
     ty_value_init(&owned_copy);
     ty_value_init(&owned_move);
     if (ty_value_copy(&owned_copy, &owned_source) != 0 ||
-        owned_copy.kind != TY_VALUE_STRING || owned_copy.as.s.len != 5) ok = 0;
+        owned_copy.kind != TY_VALUE_STRING || owned_copy.as.s->len != 5) ok = 0;
     if (ty_value_move(&owned_move, &owned_source) != 0 ||
         owned_source.kind != TY_VALUE_NONE || owned_move.kind != TY_VALUE_STRING ||
-        owned_move.as.s.len != 5) ok = 0;
+        owned_move.as.s->len != 5) ok = 0;
     ty_value_release(&owned_copy);
     ty_value_release(&owned_move);
+
+    TyValue shared_string_value = ty_string_value(ty_string_from_cstr("shared"));
+    TyValue string_alias = ty_value_retain(&shared_string_value);
+    if (string_alias.kind != TY_VALUE_STRING ||
+        ty_value_make_unique(&string_alias) != 0 ||
+        string_alias.as.s == shared_string_value.as.s) {
+        ok = 0;
+    } else {
+        string_alias.as.s->data[0] = 'S';
+        if (memcmp(shared_string_value.as.s->data, "shared", 6) != 0 ||
+            memcmp(string_alias.as.s->data, "Shared", 6) != 0) ok = 0;
+    }
+    ty_value_free(&string_alias);
+    ty_value_free(&shared_string_value);
+
+    TyValue shared_list = ty_list();
+    if (ty_list_append(&shared_list, ty_int(1)) != 0) ok = 0;
+    TyValue list_alias = ty_value_retain(&shared_list);
+    if (list_alias.kind != TY_VALUE_LIST || ty_list_append(&list_alias, ty_int(2)) != 0 ||
+        shared_list.as.list->len != 1 || list_alias.as.list->len != 2 ||
+        shared_list.as.list == list_alias.as.list) ok = 0;
+    ty_value_free(&list_alias);
+    ty_value_free(&shared_list);
+
+    /* An outer shallow detach must retain child COW state rather than sharing
+     * mutable children. This is the nested-list analogue of the compiler's
+     * function-plan list: only the changed path may detach. */
+    TyValue nested_outer = ty_list();
+    if (ty_list_append(&nested_outer, ty_list()) != 0 ||
+        ty_list_append(&nested_outer.as.list->items[0], ty_int(1)) != 0) ok = 0;
+    TyValue nested_alias = ty_none();
+    if (nested_outer.as.list && nested_outer.as.list->len == 1) {
+        nested_alias = ty_value_retain(&nested_outer);
+        if (nested_alias.kind != TY_VALUE_LIST || ty_list_append(&nested_alias, ty_none()) != 0 ||
+            ty_list_append(&nested_alias.as.list->items[0], ty_int(2)) != 0 ||
+            nested_outer.as.list == nested_alias.as.list ||
+            nested_outer.as.list->items[0].kind != TY_VALUE_LIST ||
+            nested_alias.as.list->items[0].kind != TY_VALUE_LIST ||
+            nested_outer.as.list->items[0].as.list->len != 1 ||
+            nested_alias.as.list->items[0].as.list->len != 2 ||
+            nested_outer.as.list->items[0].as.list == nested_alias.as.list->items[0].as.list) {
+            ok = 0;
+        }
+    }
+    ty_value_free(&nested_alias);
+    ty_value_free(&nested_outer);
+
+    TyValue shared_dict = ty_dict();
+    if (ty_dict_set(&shared_dict, "first", ty_int(1)) != 0) ok = 0;
+    TyValue dict_alias = ty_value_retain(&shared_dict);
+    if (dict_alias.kind != TY_VALUE_DICT || ty_dict_set(&dict_alias, "second", ty_int(2)) != 0 ||
+        ty_dict_get_const(&shared_dict, "second") != NULL ||
+        ty_dict_get_const(&dict_alias, "second") == NULL ||
+        shared_dict.as.dict == dict_alias.as.dict) ok = 0;
+    ty_value_free(&dict_alias);
+    ty_value_free(&shared_dict);
 
     const char *writer_path = "/tmp/tyrionc_writer_selftest.txt";
     TyValue writer = ty_writer_open(ty_string_from_cstr(writer_path));
@@ -1255,8 +1773,8 @@ int ty_runtime_selftest(void) {
     }
     TyValue token_copy = ty_ast_builder_get(&builder_alias, 0, 0);
     const TyValue *token_text = ty_dict_get_const(&token_copy, "text");
-    if (!token_copy.borrowed || !token_text || token_text->kind != TY_VALUE_STRING ||
-        token_text->as.s.len != 7 || memcmp(token_text->as.s.data, "builder", 7) != 0) {
+    if (!token_text || token_text->kind != TY_VALUE_STRING ||
+        token_text->as.s->len != 7 || memcmp(token_text->as.s->data, "builder", 7) != 0) {
         ok = 0;
     }
     TyValue compact_kind = ty_string_value(ty_string_from_cstr("IDENTIFIER"));
@@ -1270,11 +1788,11 @@ int ty_runtime_selftest(void) {
     TyValue compact_line_field = ty_ast_builder_token_field(&builder_alias, 0, "line");
     TyValue compact_column_field = ty_ast_builder_token_field(&builder_alias, 0, "column");
     if (compact_kind_field.kind != TY_VALUE_STRING ||
-        compact_kind_field.as.s.len != 10 ||
-        memcmp(compact_kind_field.as.s.data, "IDENTIFIER", 10) != 0 ||
+        compact_kind_field.as.s->len != 10 ||
+        memcmp(compact_kind_field.as.s->data, "IDENTIFIER", 10) != 0 ||
         compact_text_field.kind != TY_VALUE_STRING ||
-        compact_text_field.as.s.len != 5 ||
-        memcmp(compact_text_field.as.s.data, "alpha", 5) != 0 ||
+        compact_text_field.as.s->len != 5 ||
+        memcmp(compact_text_field.as.s->data, "alpha", 5) != 0 ||
         compact_line_field.kind != TY_VALUE_INT || compact_line_field.as.i != 3 ||
         compact_column_field.kind != TY_VALUE_INT || compact_column_field.as.i != 7) {
         ok = 0;
@@ -1287,16 +1805,16 @@ int ty_runtime_selftest(void) {
     ty_value_free(&compact_text);
     TyValue *builder_lane0 = ty_ast_builder_lane(&builder, 0);
     TyValue *builder_lane1 = ty_ast_builder_lane(&builder, 1);
-    TyValue *lane0_items = builder_lane0 ? builder_lane0->as.list.items : NULL;
-    TyValue *lane1_items = builder_lane1 ? builder_lane1->as.list.items : NULL;
+    TyValue *lane0_items = builder_lane0 ? builder_lane0->as.list->items : NULL;
+    TyValue *lane1_items = builder_lane1 ? builder_lane1->as.list->items : NULL;
     TyValue builder_result = ty_ast_builder_finish(&builder);
-    if (builder_result.kind != TY_VALUE_LIST || builder_result.as.list.len != 2 ||
-        builder_result.as.list.items[0].kind != TY_VALUE_LIST ||
-        builder_result.as.list.items[0].as.list.len != 1 ||
-        builder_result.as.list.items[0].as.list.items != lane0_items ||
-        builder_result.as.list.items[1].kind != TY_VALUE_LIST ||
-        builder_result.as.list.items[1].as.list.len != 1 ||
-        builder_result.as.list.items[1].as.list.items != lane1_items ||
+    if (builder_result.kind != TY_VALUE_LIST || builder_result.as.list->len != 2 ||
+        builder_result.as.list->items[0].kind != TY_VALUE_LIST ||
+        builder_result.as.list->items[0].as.list->len != 1 ||
+        builder_result.as.list->items[0].as.list->items != lane0_items ||
+        builder_result.as.list->items[1].kind != TY_VALUE_LIST ||
+        builder_result.as.list->items[1].as.list->len != 1 ||
+        builder_result.as.list->items[1].as.list->items != lane1_items ||
         ty_ast_builder_len(&builder_alias, 0) != 0 ||
         ty_ast_builder_len(&builder_alias, 1) != 0) {
         ok = 0;

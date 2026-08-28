@@ -4528,7 +4528,7 @@ def emit_exec_fn_build_compiler_cli_native(out, target, fn):
 
 def emit_exec_fn_generic_source_body(out, target, fn):
     single_inventory = lowered_function_inventory_from_functions([fn])
-    return emit_exec_fn_generic_source_bodies_from_inventory(out, single_inventory)
+    return emit_exec_fn_generic_source_bodies_from_inventory(out, target, single_inventory)
 
 def emit_exec_fn_generic_source_argument_copy(out, target, name, idx):
     value_tag_x10 = generated_value_tag_mem("x10")

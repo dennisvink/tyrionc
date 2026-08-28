@@ -2573,6 +2573,11 @@ def emit_runtime_native_direct_runtime(out, target, plan):
     value_tag_x21 = generated_value_tag_mem("x21")
     value_tag_x22 = generated_value_tag_mem("x22")
 
+    # Mach-O libc/libm symbols carry a leading underscore; the portable
+    # runtime snippets use the ELF spelling. Add aliases at this boundary so
+    # C-bootstrap-generated Darwin ARM64 fixtures link correctly.
+    if target["backend"] == "darwin-aarch64":
+        out = asm_raw(out, ".globl memmove\n.set memmove, _memmove\n.globl pow\n.set pow, _pow\n")
     out = runtime_native_append_target_asm_text(out, native_runtime_direct_lifecycle_text(), target)
     out = runtime_native_append_target_asm_text(out, native_runtime_direct_strings_text(), target)
     out = runtime_native_append_target_asm_text(out, native_runtime_direct_collections_text(), target)

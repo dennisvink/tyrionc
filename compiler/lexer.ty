@@ -83,7 +83,7 @@ def keyword_kind(word):
         return "KW_NONE"
     if word == "break":
         return "KW_BREAK"
-    if word == "continue" or word == "next":
+    if word == "continue":
         return "KW_CONTINUE"
     if word == "unless":
         return "KW_UNLESS"
@@ -473,11 +473,11 @@ def lex(source):
 
 def source_inventory(path):
     source = read_text_file(path)
-    lines = source.split("\n")
+    lines = split_inventory_text(source, "\n")
     nonempty = 0
     idx = 0
     while idx < len(lines):
-        if lines[idx].strip() != "":
+        if trim_spaces(lines[idx]) != "":
             nonempty = nonempty + 1
         idx = idx + 1
     return {"line_count": len(lines), "nonempty_line_count": nonempty}
@@ -507,4 +507,3 @@ def token_inventory(tokens):
                 out["keyword_count"] = out["keyword_count"] + 1
         idx = idx + 1
     return out
-

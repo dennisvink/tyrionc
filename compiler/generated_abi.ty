@@ -557,3 +557,9 @@ def generated_state_scope_floor_mem(reg):
 
 def generated_active_compiler_source_label():
     return "L_active_compiler_source_ptr"
+
+
+def generated_value_tag_iterator():
+    # Owned snapshot iterator record. Byte 0 points to a refcounted record
+    # containing the mutable index and one retained source value slot.
+    return 23

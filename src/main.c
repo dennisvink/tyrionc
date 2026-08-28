@@ -212,7 +212,7 @@ static int command_exec(const char *path, const char *function_name) {
     } else if (out.kind == TY_VALUE_BOOL) {
         printf("return=%s\n", out.as.b ? "True" : "False");
     } else if (out.kind == TY_VALUE_STRING) {
-        printf("return=%s\n", out.as.s.data ? out.as.s.data : "");
+        printf("return=%s\n", out.as.s->data ? out.as.s->data : "");
     } else if (out.kind != TY_VALUE_NONE) {
         printf("return=<value>\n");
     }
@@ -254,7 +254,7 @@ static void print_return_value(const TyValue *out) {
     } else if (out->kind == TY_VALUE_BOOL) {
         printf("return=%s\n", out->as.b ? "True" : "False");
     } else if (out->kind == TY_VALUE_STRING) {
-        printf("return=%s\n", out->as.s.data ? out->as.s.data : "");
+        printf("return=%s\n", out->as.s->data ? out->as.s->data : "");
     } else if (out->kind != TY_VALUE_NONE) {
         printf("return=<value>\n");
     }

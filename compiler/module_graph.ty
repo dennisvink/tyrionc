@@ -8,7 +8,7 @@
 
 def module_graph_import_name(line):
     text = trim_spaces(line)
-    parts = text.split(" ")
+    parts = split_inventory_text(text, " ")
     if len(parts) >= 2 and (parts[0] == "import" or parts[0] == "from"):
         return parts[1]
     return ""
@@ -16,7 +16,7 @@ def module_graph_import_name(line):
 
 def module_graph_metadata_line(line):
     text = trim_spaces(line)
-    parts = text.split(" ")
+    parts = split_inventory_text(text, " ")
     return len(parts) >= 1 and (parts[0] == "module" or parts[0] == "export")
 
 
@@ -72,7 +72,7 @@ def module_graph_visit(path, root_path, loaded, active, symbols, depth):
         next_active.append(active_path)
     next_active.append(path)
     source = read_text_file(path)
-    lines = source.split("\n")
+    lines = split_inventory_text(source, "\n")
     out = "# module-source: " + path + "\n"
     idx = 0
     while idx < len(lines):
